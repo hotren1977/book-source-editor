@@ -343,30 +343,45 @@ def _select_segment(nodes, seg):
                     found.append(d)
             out.extend(_pick(found, spec))
         return out
-    # CSS子集：tag / .cls / #id / tag.cls / [attr] / 空格后代
+    # CSS子集：tag/.cls(可多个)/#id/[attr]/空格后代/>子级/:nth-child
+    seg = seg.replace(">", " > ")
     cur = nodes
+    child_only = False
     for part in seg.split():
-        nxt = []
-        mm = re.match(r"^([a-zA-Z][\w-]*)?([.#][\w-]+)?(\[[^\]]+\])?"
-                      r"((?:[.!:][-\d:]+)?)$", part)
+        if part == ">":
+            child_only = True
+            continue
+        part = part.split(",")[0]
+        nth = None
+        nm = re.search(r":nth-child\((\d+)\)|:first-child|:last-child",
+                       part)
+        if nm:
+            nth = nm.group(0)
+            part = part[:nm.start()] + part[nm.end():]
+        mm = re.match(r"^([a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)"
+                      r"(\[[^\]]+\])?((?:[.!:][-\d:]+)?)$", part)
         if not mm:
             return []
-        tag, clsid, attr, spec = mm.groups()
+        tag, clsids, attr, spec = mm.groups()
+        nxt = []
         for n in cur:
+            pool = n.children if child_only else \
+                [d for d in n.iter_all() if d is not n]
             found = []
-            for d in n.iter_all():
-                if d is n:
-                    continue
+            for d in pool:
                 if tag and d.tag != tag.lower():
                     continue
-                if clsid:
-                    if clsid[0] == "." and clsid[1:] not in d.classes():
-                        continue
-                    if clsid[0] == "#" and d.attrs.get("id") != clsid[1:]:
-                        continue
+                ok = True
+                for c in re.findall(r"([.#])([\w-]+)", clsids or ""):
+                    if c[0] == "." and c[1] not in d.classes():
+                        ok = False
+                    if c[0] == "#" and d.attrs.get("id") != c[1]:
+                        ok = False
+                if not ok:
+                    continue
                 if attr:
-                    am = re.match(r"\[([\w-]+)(?:[*^$]?=[\"']?([^\"'\]]*)"
-                                  r"[\"']?)?\]", attr)
+                    am = re.match(r"\[([\w-]+)(?:[*^$]?=[\"']?"
+                                  r"([^\"'\]]*)[\"']?)?\]", attr)
                     if am:
                         k, v = am.groups()
                         if k not in d.attrs:
@@ -374,8 +389,62 @@ def _select_segment(nodes, seg):
                         if v and v not in d.attrs.get(k, ""):
                             continue
                 found.append(d)
+            if nth:
+                if nth == ":first-child":
+                    found = found[:1]
+                elif nth == ":last-child":
+                    found = found[-1:]
+                else:
+                    i = int(re.search(r"\d+", nth).group()) - 1
+                    found = found[i:i + 1]
             nxt.extend(_pick(found, spec))
         cur = nxt
+        child_only = False
+        if not cur:
+            break
+    return cur
+
+
+def _xpath_elements(root, rule):
+    """XPath子集：//tag[@attr='v']//tag2[n]/tag3 等。"""
+    rule = rule.strip()
+    if rule.startswith("@XPath:") or rule.startswith("@xpath:"):
+        rule = rule[7:]
+    steps = re.findall(r"(//|/)([^/]+)", rule)
+    if not steps:
+        return []
+    cur = [root]
+    for axis, step in steps:
+        step = step.strip()
+        m = re.match(r"^([\w*.-]+)(?:\[(.+)\])?$", step)
+        if not m:
+            return []
+        tag, pred = m.groups()
+        nxt = []
+        for n in cur:
+            pool = [d for d in n.iter_all() if d is not n] \
+                if axis == "//" else n.children
+            found = [d for d in pool
+                     if tag == "*" or d.tag == tag.lower()]
+            if pred:
+                pm = re.match(r"@([\w-]+)\s*=\s*[\"']([^\"']*)[\"']",
+                              pred)
+                cm = re.match(r"contains\(@([\w-]+),\s*[\"']"
+                              r"([^\"']*)[\"']\)", pred)
+                if pm:
+                    found = [d for d in found
+                             if d.attrs.get(pm.group(1)) == pm.group(2)]
+                elif cm:
+                    found = [d for d in found
+                             if cm.group(2) in d.attrs.get(cm.group(1),
+                                                            "")]
+                elif pred.isdigit():
+                    i = int(pred) - 1
+                    found = found[i:i + 1]
+            nxt.extend(found)
+        cur = nxt
+        if not cur:
+            break
     return cur
 
 
@@ -386,8 +455,14 @@ def eval_elements(root, rule):
         return []
     if rule.startswith("-"):
         rule = rule[1:]
+    rule = rule.split("##")[0]
     for alt in rule.split("||"):
         alt = alt.strip()
+        if alt.startswith(("//", "@XPath", "@xpath")):
+            nodes = _xpath_elements(root, alt)
+            if nodes:
+                return nodes
+            continue
         if alt.startswith("@css:"):
             alt = alt[5:]
         # 去掉末尾属性段
@@ -423,6 +498,29 @@ def eval_string(root, rule, base_url=""):
             replace = (parts[1], parts[2] if len(parts) > 2 else "")
     for alt in rule.split("||"):
         alt = alt.strip()
+        if alt.startswith(("//", "@XPath", "@xpath")):
+            # XPath末尾 /@attr 或 /text()
+            attr = "text"
+            am = re.search(r"/@([\w-]+)$", alt)
+            if am:
+                attr, alt = am.group(1), alt[:am.start()]
+            elif alt.endswith("/text()"):
+                alt = alt[:-7]
+            nodes = _xpath_elements(root, alt)
+            if nodes:
+                node = nodes[0]
+                val = re.sub(r"\s+", " ", node.text()).strip() \
+                    if attr == "text" else node.attrs.get(attr, "")
+                if val and attr in ("href", "src"):
+                    val = urljoin(base_url, val)
+                if val:
+                    if replace:
+                        try:
+                            val = re.sub(replace[0], replace[1], val)
+                        except re.error:
+                            pass
+                    return val.strip()
+            continue
         if alt.startswith("@css:"):
             alt = alt[5:]
         segs = [s for s in alt.split("@") if s.strip()]
@@ -493,19 +591,21 @@ def parse_headers(src):
     if h.startswith("{"):
         try:
             d = json.loads(h)
-            return {str(k): str(v) for k, v in d.items()}
+            return {str(k).strip(): str(v).strip()
+                    for k, v in d.items()
+                    if "\n" not in str(v) and "\r" not in str(v)}
         except Exception:
             return {}
     return {}
 
 
 def build_search_request(src, keyword):
-    """返回 (method,url,body,charset) 或 None（JS源无法静态构建）。"""
+    """返回 (method,url,body,charset,headers) 或 None（JS源）。"""
     surl = (src.get("searchUrl") or "").strip()
     if not surl or "@js" in surl or "<js>" in surl or "webView" in surl:
         return None
-    base = src.get("bookSourceUrl") or ""
-    method, body, charset = "GET", None, None
+    base = (src.get("bookSourceUrl") or "").split("#")[0]
+    method, body, charset, headers = "GET", None, None, {}
     url_part = surl
     if ",{" in surl:
         url_part, _, opt = surl.partition(",{")
@@ -514,6 +614,10 @@ def build_search_request(src, keyword):
             method = (o.get("method") or "GET").upper()
             body = o.get("body")
             charset = o.get("charset")
+            if isinstance(o.get("headers"), dict):
+                headers = {str(k).strip(): str(v).strip()
+                           for k, v in o["headers"].items()
+                           if "\n" not in str(v)}
             if o.get("webView"):
                 return None
         except Exception:
@@ -524,63 +628,114 @@ def build_search_request(src, keyword):
         enc_key = quote(keyword.encode("gb18030"))
     url = url.replace("{{key}}", enc_key).replace("{{page}}", "1")
     url = re.sub(r"\{\{[^}]*\}\}", enc_key, url)
-    if body:
-        body = body.replace("{{key}}", enc_key).replace("{{page}}", "1")
+    if isinstance(body, dict):
+        body = {k: str(v).replace("{{key}}", keyword)
+                .replace("{{page}}", "1") for k, v in body.items()}
+        body = re.sub(r"\{\{[^}]*\}\}", keyword,
+                      urlencode(body))
+    elif body:
+        body = str(body).replace("{{key}}", enc_key) \
+            .replace("{{page}}", "1")
         body = re.sub(r"\{\{[^}]*\}\}", enc_key, body)
-    return method, url, body, charset
+    if base:
+        headers.setdefault("Referer", base)
+    return method, url, body, charset, headers
+
+
+def _probe_site(src, timeout):
+    """JS源无法静态执行规则时，至少探站点是否可达。"""
+    base = (src.get("bookSourceUrl") or "").split("#")[0]
+    if not base.startswith("http"):
+        return "unknown", "需JS判定（无站点地址可探）"
+    try:
+        status, _t, _f = fetch(base, headers=parse_headers(src),
+                               timeout=min(timeout, 10))
+    except Exception as e:
+        return "fail", f"需JS判定，但站点不可达（{type(e).__name__}），" \
+                       "疑似失效"
+    if status in (403, 429, 503):
+        return "unknown", f"需JS判定，站点返回HTTP {status}" \
+                          "（反爬/限流，无法确认）"
+    if status >= 400:
+        return "unknown", f"需JS判定，站点返回HTTP {status}，无法确认"
+    return "unknown", "需JS判定，站点可达（规则含JS，静态检验" \
+                      "无法执行，以轻悦时光实测为准）"
 
 
 def test_source(src, timeout=15):
-    """真实执行搜索并用规则取数。返回 (status, info, ms)。"""
+    """真实执行搜索并用规则取数。返回 (status, info, ms)。
+    status: ok有效 / fail失效 / unknown无法判定（JS、反爬、验证码等，
+    不等于失效）。"""
     t0 = time.time()
     rule = src.get("ruleSearch") or {}
-    book_list_rule = rule.get("bookList") or "" if isinstance(rule, dict) \
-        else ""
+    if not isinstance(rule, dict):
+        rule = {}
+    book_list_rule = rule.get("bookList") or ""
+    if not book_list_rule.strip():
+        return "unknown", "无搜索列表规则，无法判定", 0
     if "@js" in book_list_rule or "<js>" in book_list_rule:
-        return "unknown", "搜索规则含JS，静态检验无法判定", 0
-    kw = (rule.get("checkKeyWord") or "").strip() \
-        if isinstance(rule, dict) else ""
+        st, info = _probe_site(src, timeout)
+        return st, info, int((time.time() - t0) * 1000)
+    kw = (rule.get("checkKeyWord") or "").strip()
     if not kw or any(c in kw for c in "/{}$@"):
         kw = "我的"
-    req = build_search_request(src, kw)
-    if req is None:
-        return "unknown", "searchUrl含JS/webView，静态检验无法判定", 0
-    method, url, body, charset = req
-    headers = parse_headers(src)
-    if method == "POST":
-        headers.setdefault("Content-Type",
-                           "application/x-www-form-urlencoded")
-    try:
-        status, text, final = fetch(url, method, body, headers, charset,
-                                    timeout)
-    except Exception as e:
-        return "fail", f"请求失败: {type(e).__name__}", \
-            int((time.time() - t0) * 1000)
-    ms = int((time.time() - t0) * 1000)
-    if status >= 400:
-        return "fail", f"HTTP {status}", ms
-    if len(text) < 200:
-        return "fail", f"响应过短({len(text)}字)", ms
-    # JSON接口源
-    if book_list_rule.strip().startswith("$"):
+    keywords = [kw] if kw != "我的" else ["我的", "斗破苍穹"]
+    last = None
+    for kw in keywords:
+        req = build_search_request(src, kw)
+        if req is None:
+            st, info = _probe_site(src, timeout)
+            return st, info, int((time.time() - t0) * 1000)
+        method, url, body, charset, opt_headers = req
+        headers = parse_headers(src)
+        headers.update(opt_headers)
+        if method == "POST":
+            headers.setdefault("Content-Type",
+                               "application/x-www-form-urlencoded")
         try:
-            data = json.loads(text)
-            items = jsonpath_list(data, book_list_rule.split("##")[0])
-            if items:
-                return "ok", f"搜索返回{len(items)}条", ms
-            return "fail", "JSON搜索无结果", ms
-        except Exception:
-            return "fail", "响应非JSON", ms
-    root = parse_dom(text)
-    items = eval_elements(root, book_list_rule)
-    if items:
-        name = eval_string(items[0], rule.get("name") or "", final)
-        if name:
-            return "ok", f"搜索返回{len(items)}条，首条《{name[:20]}》", ms
-        return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms
-    if kw in text:
-        return "unknown", "页面含关键词但列表规则未命中（可能需JS渲染）", ms
-    return "fail", "搜索无结果（列表规则未命中）", ms
+            status, text, final = fetch(url, method, body, headers,
+                                        charset, timeout)
+        except Exception as e:
+            return "fail", f"请求失败: {type(e).__name__}", \
+                int((time.time() - t0) * 1000)
+        ms = int((time.time() - t0) * 1000)
+        if status in (403, 429, 503):
+            return "unknown", f"HTTP {status}（反爬/限流，无法判定，" \
+                              "不等于失效）", ms
+        if status >= 400:
+            return "fail", f"HTTP {status}", ms
+        if len(text) < 200:
+            last = ("fail", f"响应过短({len(text)}字)", ms)
+            continue
+        if any(m in text for m in ("验证码", "人机验证", "captcha",
+                                   "滑动验证", "请完成验证")):
+            return "unknown", "搜索页要求验证码，无法判定", ms
+        if book_list_rule.strip().startswith("$"):
+            try:
+                data = json.loads(text)
+                items = jsonpath_list(data,
+                                      book_list_rule.split("##")[0])
+                if items:
+                    return "ok", f"搜索返回{len(items)}条", ms
+                last = ("fail", "JSON搜索无结果", ms)
+                continue
+            except Exception:
+                return "unknown", "响应非JSON（可能需登录/JS），" \
+                                  "无法判定", ms
+        root = parse_dom(text)
+        items = eval_elements(root, book_list_rule)
+        if items:
+            name = eval_string(items[0], rule.get("name") or "", final)
+            if name:
+                return "ok", f"搜索返回{len(items)}条，首条" \
+                             f"《{name[:20]}》", ms
+            return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms
+        if kw in text:
+            last = ("unknown", "页面含关键词但列表规则未命中"
+                               "（可能需JS渲染/规则已变）", ms)
+        else:
+            last = ("fail", "搜索无结果（列表规则未命中）", ms)
+    return last
 
 
 # ---------------- 书源自动制作 ----------------
@@ -1645,11 +1800,12 @@ class ChipRow(tk.Frame):
     （「全部分组」固定首位不可改）。回调均可空。"""
 
     def __init__(self, parent, on_pick, on_add=None, on_rename=None,
-                 on_delete=None, on_reorder=None):
+                 on_delete=None, on_reorder=None, on_merge=None):
         super().__init__(parent, bg=BG_PANEL)
         self.on_pick = on_pick
         self.on_add, self.on_rename = on_add, on_rename
         self.on_delete, self.on_reorder = on_delete, on_reorder
+        self.on_merge = on_merge
         self.groups = []
         self._chip_drag = None
         self.value = "全部分组"
@@ -1710,6 +1866,17 @@ class ChipRow(tk.Frame):
                        bd=0)
         menu.add_command(label=f"重命名分组「{g}」",
                          command=lambda: self.on_rename and self.on_rename(g))
+        if self.on_merge:
+            sub = tk.Menu(menu, tearoff=0, bg=BG_CARD, fg=TEXT,
+                          activebackground=SEL_BG,
+                          activeforeground=TEXT, bd=0)
+            for other in self.groups:
+                if other in ("全部分组", g):
+                    continue
+                sub.add_command(
+                    label=f"合并到「{other}」",
+                    command=lambda o=other: self.on_merge(g, o))
+            menu.add_cascade(label=f"合并分组「{g}」到…", menu=sub)
         menu.add_command(label=f"删除分组「{g}」",
                          command=lambda: self.on_delete and self.on_delete(g))
         menu.tk_popup(e.x_root, e.y_root)
@@ -1845,6 +2012,8 @@ class SourcePanel(tk.Frame):
         self.group_value = "全部分组"
         self.stat_filter = None     # ok/fail/unknown/dup/libdup
         self.visible = []
+        self.sort_key = None        # 标题点击排序（仅显示，不改手动顺序）
+        self.sort_rev = False
         self._build()
 
     @property
@@ -1946,10 +2115,8 @@ class SourcePanel(tk.Frame):
             ttk.Spinbox(bar2, from_=3, to=60, width=5,
                         textvariable=app.timeout_var,
                         style="Dark.TSpinbox").pack(side="left")
-            app.label(bar2, "视图", muted=True).pack(side="left",
-                                                     padx=(12, 4))
-            self._view_toggle(bar2)
-            app.label(bar2, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序",
+            app.label(bar2, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序 · "
+                      "点标题排序 · 拖到分组标签改分组",
                       muted=True, size=9).pack(side="left", padx=8)
         if self.kind == "imp":
             filt = app.panel(self)
@@ -1972,10 +2139,8 @@ class SourcePanel(tk.Frame):
                                    lambda e: self.refresh())
             app.btn(row, "删除失效项", self.delete_failed).pack(
                 side="left", padx=10)
-            app.label(row, "视图", muted=True).pack(side="left",
-                                                    padx=(6, 4))
-            self._view_toggle(row)
-            app.label(row, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序",
+            app.label(row, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序 · "
+                      "点标题排序 · 拖到分组标签改分组",
                       muted=True, size=9).pack(side="left", padx=8)
             self.chips_parent = filt
         else:
@@ -1984,13 +2149,9 @@ class SourcePanel(tk.Frame):
         self.chips = ChipRow(
             self.chips_parent, self._chip_pick,
             on_add=self.group_add, on_rename=self.group_rename,
-            on_delete=self.group_delete, on_reorder=self.group_reorder)
+            on_delete=self.group_delete, on_reorder=self.group_reorder,
+            on_merge=self.group_merge)
         self.chips.pack(fill="x", pady=(6, 0))
-        self.wall = CardWall(
-            self, app, lambda i: app.edit_source(self, i),
-            on_reorder=self.reorder_visible,
-            on_drop_group=self.drop_on_group)
-        self.wall.pack(fill="both", expand=True, padx=12, pady=6)
         cols = [("name", "书源名称"), ("group", "分组"),
                 ("type", "类型"), ("status", "状态"),
                 ("resp", "响应(ms)"), ("info", "检验说明"),
@@ -2005,8 +2166,12 @@ class SourcePanel(tk.Frame):
                        ("unknown", WARN_FG), ("dup", WARN_FG),
                        ("libdup", WARN_FG)):
             self.tree.tag_configure(st, foreground=fg)
+        self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
         self.tree.bind("<Double-1>", lambda e: self.edit_selected())
         self._bind_tree_drag()
+        for key, title in cols:
+            self.tree.heading(key, text=title,
+                              command=lambda k=key: self.sort_by(k))
         p = app.panel(self)
         self.progress = ttk.Progressbar(
             p, mode="determinate", style="Dark.Horizontal.TProgressbar")
@@ -2016,23 +2181,6 @@ class SourcePanel(tk.Frame):
         # 书源库页签：chips 放在筛选面板下方单独一行
         host = self.app.panel(self)
         return host
-
-    def _view_toggle(self, parent):
-        var = tk.StringVar(value="卡片")
-        box = ttk.Combobox(parent, width=7, state="readonly",
-                           textvariable=var, values=["卡片", "列表"],
-                           style="Dark.TCombobox")
-        box.pack(side="left")
-        box.bind("<<ComboboxSelected>>",
-                 lambda e: self._set_view(var.get()))
-
-    def _set_view(self, mode):
-        if mode == "卡片":
-            self.tree_wrap.pack_forget()
-            self.wall.pack(fill="both", expand=True, padx=12, pady=6)
-        else:
-            self.wall.pack_forget()
-            self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
 
     # ---------- 状态/徽标 ----------
     def status_of(self, idx):
@@ -2083,17 +2231,9 @@ class SourcePanel(tk.Frame):
                     STATUS_TEXT.get(st) != status_sel:
                 continue
             self.visible.append(i)
-        entries = []
-        for i in self.visible:
-            s = self.sources[i]
-            badge, fg = self.badge_of(i)
-            entries.append({
-                "idx": i, "name": s.get("bookSourceName") or "(未命名)",
-                "group": s.get("bookSourceGroup") or "未分组",
-                "sub": f"{TYPE_TEXT.get(s.get('bookSourceType', 0), '?')}"
-                       f" · {s.get('bookSourceGroup') or '未分组'}",
-                "badge": badge, "badge_fg": fg, "logo": ""})
-        self.wall.render(entries)
+        if getattr(self, "sort_key", None):
+            self.visible.sort(key=lambda i: self._sort_val(i),
+                              reverse=self.sort_rev)
         for item in self.tree.get_children():
             self.tree.delete(item)
         for i in self.visible:
@@ -2117,7 +2257,7 @@ class SourcePanel(tk.Frame):
 
     # ---------- 选择 ----------
     def selected_idxs(self):
-        sel = set(self.wall.selected)
+        sel = set()
         for iid in self.tree.selection():
             try:
                 sel.add(int(iid))
@@ -2142,7 +2282,6 @@ class SourcePanel(tk.Frame):
             return
         for i in sorted(sel, reverse=True):
             del self.sources[i]
-        self.wall.selected = set()
         self.after_change(f"已删除 {len(sel)} 个书源")
 
     def delete_failed(self):
@@ -2191,6 +2330,8 @@ class SourcePanel(tk.Frame):
             state["iid"] = iid
 
         def motion(e):
+            if self.sort_key:
+                return
             iid = self.tree.identify_row(e.y)
             if not iid or not state.get("iid") or iid == state["iid"]:
                 return
@@ -2204,8 +2345,15 @@ class SourcePanel(tk.Frame):
             self.tree.selection_set(str(src))
             state["iid"] = str(src)
 
+        def release(e):
+            iid = state.get("iid")
+            if iid:
+                self.drop_on_group(int(iid), e.x_root, e.y_root)
+            state["iid"] = None
+
         self.tree.bind("<Button-1>", press, add="+")
         self.tree.bind("<B1-Motion>", motion, add="+")
+        self.tree.bind("<ButtonRelease-1>", release, add="+")
 
     def drop_on_group(self, idx, x_root, y_root):
         for g, b in self.chips.buttons.items():
@@ -2229,7 +2377,7 @@ class SourcePanel(tk.Frame):
         if name not in self.group_order:
             self.group_order.append(name)
         # 新分组暂无书源时用一个占位记忆：直接切到该分组提示
-        self.app.set_status(f"分组「{name}」已创建，拖拽卡片到分组"
+        self.app.set_status(f"分组「{name}」已创建，拖拽列表行到分组"
                             "标签或编辑书源分组即可归入")
         if self.kind == "lib":
             self.app.save_library()
@@ -2262,6 +2410,62 @@ class SourcePanel(tk.Frame):
         if group in self.group_order:
             self.group_order.remove(group)
         self.after_change(f"分组「{group}」已删除")
+
+    # ---------- 标题排序 ----------
+    def _sort_val(self, i):
+        s = self.sources[i]
+        st = self.app.status.get(src_key(s), {})
+        k = self.sort_key
+        if k == "name":
+            return (s.get("bookSourceName") or "").lower()
+        if k == "group":
+            return (s.get("bookSourceGroup") or "未分组").lower()
+        if k == "type":
+            return s.get("bookSourceType", 0)
+        if k == "status":
+            return STATUS_TEXT.get(self.status_of(i), "")
+        if k == "resp":
+            return st.get("ms") or 10 ** 9
+        if k == "info":
+            return st.get("info", "")
+        return (s.get("bookSourceUrl") or "").lower()
+
+    def sort_by(self, key):
+        if self.sort_key == key:
+            self.sort_rev = not self.sort_rev
+        else:
+            self.sort_key, self.sort_rev = key, False
+        titles = {"name": "书源名称", "group": "分组", "type": "类型",
+                  "status": "状态", "resp": "响应(ms)",
+                  "info": "检验说明", "url": "书源URL"}
+        for k, t in titles.items():
+            mark = (" ▼" if self.sort_rev else " ▲") \
+                if k == self.sort_key else ""
+            self.tree.heading(k, text=t + mark)
+        self.refresh()
+        self.app.set_status("已按标题排序（仅显示顺序，手动排序未改；"
+                            "排序状态下拖拽改序停用）")
+
+    def group_merge(self, src_group, dst_group):
+        """把 src_group 全部书源并入 dst_group，src_group 消失。"""
+        n = 0
+        for s in self.sources:
+            parts = groups_of(s)
+            if src_group in parts:
+                n += 1
+                parts = [dst_group if p == src_group else p
+                         for p in parts]
+                seen = []
+                for p in parts:
+                    if p not in seen and p != "未分组":
+                        seen.append(p)
+                s["bookSourceGroup"] = ",".join(seen)
+        if src_group in self.group_order:
+            self.group_order.remove(src_group)
+        if dst_group not in self.group_order:
+            self.group_order.append(dst_group)
+        self.after_change(f"分组「{src_group}」的 {n} 个书源已合并到"
+                          f"「{dst_group}」")
 
     def group_reorder(self, order):
         target = self.app.lib_group_order if self.kind == "lib" \
@@ -2663,7 +2867,7 @@ class App:
         wrap = RoundedPanel(parent, padx=8, pady=8, expand_inner=True)
         inner = wrap.inner
         tv = ttk.Treeview(inner, columns=[c[0] for c in cols],
-                          show="tree headings", style="Dark.Treeview")
+                          show="headings", style="Dark.Treeview")
         saved = {}
         if settings_key:
             saved = (self.settings.get("tree_widths") or {}).get(
@@ -2674,9 +2878,6 @@ class App:
                 return max(30, int(saved.get(key, default)))
             except Exception:
                 return default
-        tv.column("#0", width=col_w("#0", 44), anchor="center",
-                  stretch=False)
-        tv.heading("#0", text="序号")
         for key, title in cols:
             tv.heading(key, text=title)
             tv.column(key, width=col_w(key, widths[key]), stretch=False,
@@ -2707,7 +2908,7 @@ class App:
 
     def _persist_tree_widths(self, key, tv, cols):
         try:
-            widths = {"#0": tv.column("#0", "width")}
+            widths = {}
             for k, _t in cols:
                 widths[k] = tv.column(k, "width")
         except Exception:
@@ -2936,7 +3137,6 @@ class App:
                     panel.progress.configure(value=self._test_done)
                     badge, fg = panel.badge_of(i) \
                         if i < len(panel.sources) else ("", MUTED)
-                    panel.wall.update_badge(i, badge, fg)
                     if panel.tree.exists(str(i)):
                         vals = list(panel.tree.item(str(i), "values"))
                         if len(vals) >= 7:
@@ -3183,7 +3383,7 @@ class App:
             canvas.bind("<MouseWheel>",
                         lambda e, c=canvas: c.yview_scroll(
                             int(-e.delta / 40) or -1, "units"))
-            box = RoundedPanel(inner, expand_inner=True)
+            box = RoundedPanel(inner)  # expand_inner=True 会让面板高度塌陷为10，表单不可见
             box.pack(fill="x", padx=14, pady=8)
             form = box.inner
             form.columnconfigure(1, weight=1)
