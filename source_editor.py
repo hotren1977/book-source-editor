@@ -91,19 +91,43 @@ FONT = "Microsoft YaHei UI"
 
 
 def load_json_file(path, default):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    # 主文件损坏时依次回退 .bak 备份
+    for cand in (path, path + ".bak"):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            continue
+    return default
+
+
+_SAVE_LOCK = threading.Lock()
 
 
 def save_json_file(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    """原子保存：唯一tmp写完+fsync后replace；旧文件留一份.bak。
+    全局锁防并发写同一文件互相截断。失败抛异常由调用方提示。"""
+    with _SAVE_LOCK:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(path):
+                try:
+                    import shutil
+                    shutil.copyfile(path, path + ".bak")
+                except Exception:
+                    pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            raise
 
 
 def load_settings():
@@ -4016,8 +4040,16 @@ class App:
     def save_library(self):
         for n, s in enumerate(self.lib_sources):
             s["customOrder"] = n
-        save_json_file(LIB_PATH, {"group_order": self.lib_group_order,
-                                  "sources": self.lib_sources})
+        try:
+            save_json_file(LIB_PATH,
+                           {"group_order": self.lib_group_order,
+                            "sources": self.lib_sources})
+        except Exception as e:
+            messagebox.showerror(
+                "书源库保存失败",
+                f"保存到 {LIB_PATH} 失败：{e}\n"
+                "内存中的修改还在，请检查磁盘/权限后随便改动一处"
+                "触发重新保存，或先导出JSON备份。")
 
     def recompute_dups(self):
         self._dups_cache = {"lib": dup_map(self.lib_sources),
