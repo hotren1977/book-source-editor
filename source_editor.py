@@ -3149,6 +3149,11 @@ class SourcePanel(tk.Frame):
             if self.stat_filter in FLAG_FIELDS:
                 if not flag_on(s, FLAG_FIELDS[self.stat_filter]):
                     continue
+            elif self.stat_filter and \
+                    self.stat_filter.startswith("type"):
+                if (s.get("bookSourceType") or 0) != \
+                        int(self.stat_filter[4:]):
+                    continue
             elif self.stat_filter in ("dup", "libdup"):
                 if not self.is_dup(i):
                     continue
@@ -3965,7 +3970,12 @@ class App:
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
                      ("dup", "重复", WARN_FG, "dup"),
-                     ("libdup", "与库重复", WARN_FG, "libdup"))
+                     ("libdup", "与库重复", WARN_FG, "libdup"),
+                     ("type0", "文本", TEXT, "type0"),
+                     ("type2", "漫画", TEXT, "type2"),
+                     ("type1", "听书", TEXT, "type1"),
+                     ("type4", "视频", TEXT, "type4"),
+                     ("type3", "文件", TEXT, "type3"))
         else:
             specs = (("total", "书源总数", TEXT, "__all__"),
                      ("enabled", "启用", OK_FG, "enabled"),
@@ -3974,7 +3984,12 @@ class App:
                      ("ok", "有效", OK_FG, "ok"),
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
-                     ("dup", "重复", WARN_FG, "dup"))
+                     ("dup", "重复", WARN_FG, "dup"),
+                     ("type0", "文本", TEXT, "type0"),
+                     ("type2", "漫画", TEXT, "type2"),
+                     ("type1", "听书", TEXT, "type1"),
+                     ("type4", "视频", TEXT, "type4"),
+                     ("type3", "文件", TEXT, "type3"))
         for key, title, fg, filt in specs:
             cmd = (lambda f=filt: self._stat_click(f)) if filt else None
             card = StatCard(self.stat_row, title, fg, command=cmd)
@@ -4021,7 +4036,9 @@ class App:
                 or group in groups_of(panel.sources[i])]
         counts = {"total": len(idxs), "ok": 0, "fail": 0,
                   "unknown": 0, "dup": 0, "libdup": 0,
-                  "enabled": 0, "explore": 0, "search": 0}
+                  "enabled": 0, "explore": 0, "search": 0,
+                  "type0": 0, "type1": 0, "type2": 0,
+                  "type3": 0, "type4": 0}
         for i in idxs:
             st = panel.status_of(i)
             if st in counts:
@@ -4033,6 +4050,9 @@ class App:
             for key, field in FLAG_FIELDS.items():
                 if flag_on(panel.sources[i], field):
                     counts[key] += 1
+            t = panel.sources[i].get("bookSourceType") or 0
+            if f"type{t}" in counts:
+                counts[f"type{t}"] += 1
         for key, card in self.stat_cards.items():
             card.config(text=str(counts.get(key, 0)))
             card.set_active(panel.stat_filter is None
