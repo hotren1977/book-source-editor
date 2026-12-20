@@ -1,0 +1,3327 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+阅读书源编辑器 - Windows 桌面软件
+================================================
+界面风格完全沿用「IPTV管理」：深色电视墙配色、圆角控件、统计卡片、
+分组 chips、卡片墙/列表双视图、卡片拖拽排序（幽灵跟随+滑动让位）、
+拖到分组 chip 跨组移动、分组增删/双击改名/拖拽排序。
+
+三页签：
+  书源库   本地 data/sources.json 管理：分组/排序/单条编辑/查重/
+           有效性检验（真实执行搜索请求+规则取数验证）/导入导出
+  书源制作 输入小说站网址，自动分析搜索表单→搜索→详情→目录→正文，
+           生成阅读3.0书源并自验证，可保存到书源库或导出JSON
+  书源导入 导入本地/在线书源JSON，同样可分组/排序/编辑/查重/检验，
+           另查与书源库重复，勾选后合并到书源库
+
+书源字段原样保留：编辑只改表单里的已知字段，未知字段（如
+homepageModules、ruleReview.enabled 等）往返不丢失。
+
+打包 EXE（Windows）:
+    pip install requests pyinstaller
+    pyinstaller --onefile --windowed --name SourceEditor source_editor.py
+运行目录带 data/ 文件夹（与 exe 同级）。
+"""
+import copy
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.request
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+from urllib.parse import quote, unquote, urljoin, urlparse, urlencode
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+APP_NAME = "阅读书源编辑器"
+BASE_DIR = os.path.dirname(os.path.abspath(
+    sys.executable if getattr(sys, "frozen", False) else __file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+LIB_PATH = os.path.join(DATA_DIR, "sources.json")
+STATUS_PATH = os.path.join(DATA_DIR, "status.json")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+
+UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+STATUS_TEXT = {"pending": "未测试", "testing": "测试中…", "ok": "有效",
+               "fail": "失效", "unknown": "需JS判定", "dup": "重复",
+               "libdup": "与库重复"}
+TYPE_TEXT = {0: "文本", 1: "听书", 2: "漫画", 3: "文件", 4: "视频"}
+
+# ---------- 深色电视墙配色（与 IPTV管理 完全一致） ----------
+BG = "#0b1220"
+BG_PANEL = "#0e1626"
+BG_CARD = "#121c30"
+BG_HEAD = "#0d1524"
+BG_INPUT = "#0f1930"
+BG_CHIP = "#141f36"
+BORDER = "#1a2740"
+BORDER_HOVER = "#2a3d63"
+TEXT = "#e8eef7"
+MUTED = "#8b9bb4"
+ACCENT = "#3b82f6"
+ACCENT_DARK = "#2563eb"
+SEL_BG = "#1d3a5f"
+BG_CARD_HOVER = "#1a2742"
+LOGO_BG = "#1b2947"
+LOGO_BG_HOVER = "#22345c"
+LOGO_BG_RGB = (27, 41, 71)
+SCROLL_TRACK = "#16233d"
+SCROLL_THUMB = ACCENT
+OK_FG = "#2ecc8f"
+FAIL_FG = "#ff6b6b"
+TESTING_FG = "#5aa9ff"
+WARN_FG = "#ffb84d"
+FONT = "Microsoft YaHei UI"
+
+
+def load_json_file(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json_file(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_settings():
+    d = load_json_file(SETTINGS_PATH, {})
+    return d if isinstance(d, dict) else {}
+
+
+def save_settings(settings):
+    try:
+        save_json_file(SETTINGS_PATH, settings)
+    except Exception:
+        pass
+
+
+# ---------------- 书源数据 ----------------
+def norm_url(u):
+    u = (u or "").strip()
+    p = urlparse(u)
+    if p.scheme and p.netloc:
+        path = p.path.rstrip("/") or "/"
+        return f"{p.scheme.lower()}://{p.netloc.lower()}{path}"
+    return u.rstrip("/").lower()
+
+
+def groups_of(src):
+    g = src.get("bookSourceGroup") or ""
+    parts = [x.strip() for x in re.split(r"[,;，；]", g) if x.strip()]
+    return parts or ["未分组"]
+
+
+def src_key(src):
+    return norm_url(src.get("bookSourceUrl")) + "|" + \
+        (src.get("bookSourceName") or "")
+
+
+def parse_sources_text(text):
+    """解析书源JSON文本：数组/单对象都接受，只保留含 bookSourceUrl 的。"""
+    text = text.strip().lstrip("﻿")
+    data = json.loads(text)
+    if isinstance(data, dict):
+        # 兼容 {"sources":[...]} 之类包装
+        for k in ("sources", "bookSources", "data", "list"):
+            if isinstance(data.get(k), list):
+                data = data[k]
+                break
+        else:
+            data = [data]
+    out = []
+    for x in data:
+        if isinstance(x, dict) and x.get("bookSourceUrl"):
+            # 旧格式规则可能是JSON字符串，转成对象以便编辑，导出仍是对象
+            for g in ("ruleSearch", "ruleExplore", "ruleBookInfo",
+                      "ruleToc", "ruleContent", "ruleReview"):
+                v = x.get(g)
+                if isinstance(v, str) and v.strip().startswith("{"):
+                    try:
+                        x[g] = json.loads(v)
+                    except Exception:
+                        pass
+            out.append(x)
+    return out
+
+
+def dup_map(sources):
+    """返回 {idx: 重复组key}，同 bookSourceUrl 规范化后相同即重复。"""
+    seen, dups = {}, {}
+    for i, s in enumerate(sources):
+        k = norm_url(s.get("bookSourceUrl"))
+        if k in seen:
+            dups[i] = k
+            dups[seen[k]] = k
+        else:
+            seen[k] = i
+    return dups
+
+
+# ---------------- 网络 ----------------
+def fetch(url, method="GET", body=None, headers=None, charset=None,
+          timeout=15):
+    """返回 (status, text, final_url)。charset 为空时自动探测。"""
+    hdrs = {"User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/json,*/*"}
+    if headers:
+        hdrs.update(headers)
+    if HAS_REQUESTS:
+        r = requests.request(method, url, data=body, headers=hdrs,
+                             timeout=timeout, allow_redirects=True)
+        raw, status, final = r.content, r.status_code, r.url
+        ctype = r.headers.get("Content-Type", "")
+    else:
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        req = urllib.request.Request(url, data=data, headers=hdrs,
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw, status, final = r.read(), r.status, r.geturl()
+                ctype = r.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            raw, status, final = e.read(), e.code, url
+            ctype = e.headers.get("Content-Type", "") if e.headers else ""
+    enc = charset
+    if not enc:
+        m = re.search(r"charset=([\w-]+)", ctype or "", re.I)
+        enc = m.group(1) if m else None
+    if not enc:
+        m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", raw[:4096], re.I)
+        enc = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+    if enc.lower() in ("gb2312", "gbk", "gb18030"):
+        enc = "gb18030"
+    try:
+        text = raw.decode(enc, "replace")
+    except (LookupError, UnicodeDecodeError):
+        text = raw.decode("utf-8", "replace")
+    return status, text, final
+
+
+# ---------------- 迷你DOM与规则求值（Default/CSS/JSONPath子集） ----------------
+VOID_TAGS = {"br", "img", "input", "meta", "link", "hr", "area", "base",
+             "col", "embed", "source", "track", "wbr"}
+
+
+class Node:
+    __slots__ = ("tag", "attrs", "children", "parent", "text_parts")
+
+    def __init__(self, tag, attrs, parent):
+        self.tag = tag
+        self.attrs = attrs
+        self.children = []
+        self.parent = parent
+        self.text_parts = []
+
+    def text(self):
+        parts = list(self.text_parts)
+        for c in self.children:
+            parts.append(c.text())
+        return "".join(parts)
+
+    def iter_all(self):
+        yield self
+        for c in self.children:
+            yield from c.iter_all()
+
+    def classes(self):
+        return (self.attrs.get("class") or "").split()
+
+
+class _DOMParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = Node("root", {}, None)
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = Node(tag, {k.lower(): (v or "") for k, v in attrs},
+                    self.stack[-1])
+        self.stack[-1].children.append(node)
+        if tag not in VOID_TAGS:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID_TAGS and len(self.stack) > 1:
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if data.strip():
+            self.stack[-1].text_parts.append(data)
+
+
+def parse_dom(html):
+    p = _DOMParser()
+    try:
+        p.feed(html)
+    except Exception:
+        pass
+    return p.root
+
+
+def _pick(nodes, spec):
+    """索引规格：.0 / .-1 / .1:3 / !0（排除）等，返回筛选后列表。"""
+    if not spec:
+        return nodes
+    spec = spec.lstrip(".")
+    if spec.startswith("!"):
+        excl = set()
+        for part in spec[1:].split(":"):
+            try:
+                excl.add(int(part) % max(1, len(nodes)))
+            except ValueError:
+                pass
+        return [n for i, n in enumerate(nodes) if i not in excl]
+    if ":" in spec:
+        a, _, b = spec.partition(":")
+        try:
+            lo = int(a) if a not in ("", "-") else None
+            hi = int(b) if b not in ("", "-") else None
+            return nodes[lo:hi]
+        except ValueError:
+            return nodes
+    try:
+        i = int(spec)
+        return [nodes[i]] if -len(nodes) <= i < len(nodes) else []
+    except ValueError:
+        return nodes
+
+
+def _select_segment(nodes, seg):
+    """一个Default/CSS选择段，返回新节点列表。"""
+    seg = seg.strip()
+    if not seg:
+        return nodes
+    out = []
+    if seg == "children":
+        for n in nodes:
+            out.extend(n.children)
+        return out
+    m = re.match(r"^(class|id|tag|text)\.([^.@!:\s]+)((?:[.!:][-\d:]+)?)$",
+                 seg)
+    if m:
+        kind, name, spec = m.groups()
+        for n in nodes:
+            found = []
+            for d in n.iter_all():
+                if d is n and kind != "text":
+                    continue
+                if kind == "class" and name in d.classes():
+                    found.append(d)
+                elif kind == "id" and d.attrs.get("id") == name:
+                    found.append(d)
+                elif kind == "tag" and d.tag == name.lower():
+                    found.append(d)
+                elif kind == "text" and name in d.text() and \
+                        not any(name in c.text() for c in d.children):
+                    found.append(d)
+            out.extend(_pick(found, spec))
+        return out
+    # CSS子集：tag / .cls / #id / tag.cls / [attr] / 空格后代
+    cur = nodes
+    for part in seg.split():
+        nxt = []
+        mm = re.match(r"^([a-zA-Z][\w-]*)?([.#][\w-]+)?(\[[^\]]+\])?"
+                      r"((?:[.!:][-\d:]+)?)$", part)
+        if not mm:
+            return []
+        tag, clsid, attr, spec = mm.groups()
+        for n in cur:
+            found = []
+            for d in n.iter_all():
+                if d is n:
+                    continue
+                if tag and d.tag != tag.lower():
+                    continue
+                if clsid:
+                    if clsid[0] == "." and clsid[1:] not in d.classes():
+                        continue
+                    if clsid[0] == "#" and d.attrs.get("id") != clsid[1:]:
+                        continue
+                if attr:
+                    am = re.match(r"\[([\w-]+)(?:[*^$]?=[\"']?([^\"'\]]*)"
+                                  r"[\"']?)?\]", attr)
+                    if am:
+                        k, v = am.groups()
+                        if k not in d.attrs:
+                            continue
+                        if v and v not in d.attrs.get(k, ""):
+                            continue
+                found.append(d)
+            nxt.extend(_pick(found, spec))
+        cur = nxt
+    return cur
+
+
+def eval_elements(root, rule):
+    """规则取元素列表（不支持JS/正则AllInOne，返回[]）。"""
+    rule = (rule or "").strip()
+    if not rule or "@js" in rule or "<js>" in rule:
+        return []
+    if rule.startswith("-"):
+        rule = rule[1:]
+    for alt in rule.split("||"):
+        alt = alt.strip()
+        if alt.startswith("@css:"):
+            alt = alt[5:]
+        # 去掉末尾属性段
+        segs = [s for s in alt.split("@") if s.strip()]
+        if segs and re.match(r"^(text|html|href|src|[\w-]+)$",
+                             segs[-1].strip()) and \
+                not re.match(r"^(class|id|tag|text)\.", segs[-1].strip()):
+            segs = segs[:-1]
+        nodes = [root]
+        for seg in segs:
+            # 段内 && 取并集
+            merged = []
+            for sub in seg.split("&&"):
+                merged.extend(_select_segment(nodes, sub))
+            nodes = merged
+            if not nodes:
+                break
+        if nodes:
+            return nodes
+    return []
+
+
+def eval_string(root, rule, base_url=""):
+    rule = (rule or "").strip()
+    if not rule or "@js" in rule or "<js>" in rule:
+        return ""
+    # ##正则替换
+    replace = None
+    if "##" in rule:
+        parts = rule.split("##")
+        rule = parts[0]
+        if len(parts) >= 2 and parts[1]:
+            replace = (parts[1], parts[2] if len(parts) > 2 else "")
+    for alt in rule.split("||"):
+        alt = alt.strip()
+        if alt.startswith("@css:"):
+            alt = alt[5:]
+        segs = [s for s in alt.split("@") if s.strip()]
+        attr = "text"
+        if segs and re.match(r"^(text|html|href|src|[\w-]+)$",
+                             segs[-1].strip()) and \
+                not re.match(r"^(class|id|tag|text)\.", segs[-1].strip()):
+            attr = segs[-1].strip()
+            segs = segs[:-1]
+        nodes = [root]
+        for seg in segs:
+            merged = []
+            for sub in seg.split("&&"):
+                merged.extend(_select_segment(nodes, sub))
+            nodes = merged
+            if not nodes:
+                break
+        if not nodes:
+            continue
+        node = nodes[0]
+        if attr == "text":
+            val = re.sub(r"\s+", " ", node.text()).strip()
+        elif attr == "html":
+            val = node.text()
+        else:
+            val = node.attrs.get(attr, "")
+            if val and attr in ("href", "src"):
+                val = urljoin(base_url, val)
+        if val:
+            if replace:
+                try:
+                    val = re.sub(replace[0], replace[1], val)
+                except re.error:
+                    pass
+            return val.strip()
+    return ""
+
+
+def jsonpath_list(data, rule):
+    """极简JSONPath：$.a.b[*] / $.a[0].b"""
+    rule = (rule or "").strip()
+    if not rule.startswith("$"):
+        return []
+    cur = [data]
+    for tok in re.findall(r"\.([\w-]+)|\[(\*|\d+)\]", rule[1:]):
+        key, idx = tok
+        nxt = []
+        for item in cur:
+            if key and isinstance(item, dict) and key in item:
+                nxt.append(item[key])
+            elif idx == "*" and isinstance(item, list):
+                nxt.extend(item)
+            elif idx.isdigit() and isinstance(item, list) and \
+                    int(idx) < len(item):
+                nxt.append(item[int(idx)])
+        cur = nxt
+        if not cur:
+            break
+    return cur
+
+
+# ---------------- 有效性检验 ----------------
+def parse_headers(src):
+    h = src.get("header") or ""
+    if isinstance(h, dict):
+        return h
+    h = h.strip()
+    if h.startswith("{"):
+        try:
+            d = json.loads(h)
+            return {str(k): str(v) for k, v in d.items()}
+        except Exception:
+            return {}
+    return {}
+
+
+def build_search_request(src, keyword):
+    """返回 (method,url,body,charset) 或 None（JS源无法静态构建）。"""
+    surl = (src.get("searchUrl") or "").strip()
+    if not surl or "@js" in surl or "<js>" in surl or "webView" in surl:
+        return None
+    base = src.get("bookSourceUrl") or ""
+    method, body, charset = "GET", None, None
+    url_part = surl
+    if ",{" in surl:
+        url_part, _, opt = surl.partition(",{")
+        try:
+            o = json.loads("{" + opt)
+            method = (o.get("method") or "GET").upper()
+            body = o.get("body")
+            charset = o.get("charset")
+            if o.get("webView"):
+                return None
+        except Exception:
+            pass
+    url = urljoin(base, url_part.strip())
+    enc_key = quote(keyword)
+    if charset and charset.lower().startswith("gb"):
+        enc_key = quote(keyword.encode("gb18030"))
+    url = url.replace("{{key}}", enc_key).replace("{{page}}", "1")
+    url = re.sub(r"\{\{[^}]*\}\}", enc_key, url)
+    if body:
+        body = body.replace("{{key}}", enc_key).replace("{{page}}", "1")
+        body = re.sub(r"\{\{[^}]*\}\}", enc_key, body)
+    return method, url, body, charset
+
+
+def test_source(src, timeout=15):
+    """真实执行搜索并用规则取数。返回 (status, info, ms)。"""
+    t0 = time.time()
+    rule = src.get("ruleSearch") or {}
+    book_list_rule = rule.get("bookList") or "" if isinstance(rule, dict) \
+        else ""
+    if "@js" in book_list_rule or "<js>" in book_list_rule:
+        return "unknown", "搜索规则含JS，静态检验无法判定", 0
+    kw = (rule.get("checkKeyWord") or "").strip() \
+        if isinstance(rule, dict) else ""
+    if not kw or any(c in kw for c in "/{}$@"):
+        kw = "我的"
+    req = build_search_request(src, kw)
+    if req is None:
+        return "unknown", "searchUrl含JS/webView，静态检验无法判定", 0
+    method, url, body, charset = req
+    headers = parse_headers(src)
+    if method == "POST":
+        headers.setdefault("Content-Type",
+                           "application/x-www-form-urlencoded")
+    try:
+        status, text, final = fetch(url, method, body, headers, charset,
+                                    timeout)
+    except Exception as e:
+        return "fail", f"请求失败: {type(e).__name__}", \
+            int((time.time() - t0) * 1000)
+    ms = int((time.time() - t0) * 1000)
+    if status >= 400:
+        return "fail", f"HTTP {status}", ms
+    if len(text) < 200:
+        return "fail", f"响应过短({len(text)}字)", ms
+    # JSON接口源
+    if book_list_rule.strip().startswith("$"):
+        try:
+            data = json.loads(text)
+            items = jsonpath_list(data, book_list_rule.split("##")[0])
+            if items:
+                return "ok", f"搜索返回{len(items)}条", ms
+            return "fail", "JSON搜索无结果", ms
+        except Exception:
+            return "fail", "响应非JSON", ms
+    root = parse_dom(text)
+    items = eval_elements(root, book_list_rule)
+    if items:
+        name = eval_string(items[0], rule.get("name") or "", final)
+        if name:
+            return "ok", f"搜索返回{len(items)}条，首条《{name[:20]}》", ms
+        return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms
+    if kw in text:
+        return "unknown", "页面含关键词但列表规则未命中（可能需JS渲染）", ms
+    return "fail", "搜索无结果（列表规则未命中）", ms
+
+
+# ---------------- 书源自动制作 ----------------
+def _rule_for(node, root):
+    """给节点生成Default规则：id优先，其次class首个，其次tag。"""
+    if node.attrs.get("id"):
+        return f"id.{node.attrs['id']}"
+    cls = node.classes()
+    if cls:
+        return f"class.{cls[0]}"
+    return f"tag.{node.tag}"
+
+
+def _find_search_form(root, base_url):
+    best = None
+    for form in root.iter_all():
+        if form.tag != "form":
+            continue
+        inputs = [d for d in form.iter_all() if d.tag == "input"]
+        key_input = None
+        for inp in inputs:
+            name = (inp.attrs.get("name") or "").lower()
+            typ = (inp.attrs.get("type") or "text").lower()
+            if typ in ("text", "search", "") and name and \
+                    any(k in name for k in ("key", "search", "wd", "q",
+                                            "s", "name", "word")):
+                key_input = inp
+                break
+        if key_input is None:
+            for inp in inputs:
+                if (inp.attrs.get("type") or "text").lower() in \
+                        ("text", "search") and inp.attrs.get("name"):
+                    key_input = inp
+                    break
+        if key_input is None:
+            continue
+        action = form.attrs.get("action") or base_url
+        method = (form.attrs.get("method") or "get").upper()
+        hidden = {}
+        for inp in inputs:
+            if (inp.attrs.get("type") or "").lower() == "hidden" and \
+                    inp.attrs.get("name"):
+                hidden[inp.attrs["name"]] = inp.attrs.get("value", "")
+        score = 2 if "search" in action.lower() else 1
+        cand = (score, urljoin(base_url, action), method,
+                key_input.attrs["name"], hidden)
+        if best is None or cand[0] > best[0]:
+            best = cand
+    return best[1:] if best else None
+
+
+def _repeated_items(root, min_count=3):
+    """找重复结构候选：同父级下同tag+同class的兄弟组，内含链接。"""
+    groups = {}
+    for node in root.iter_all():
+        if node.tag in ("root", "html", "body", "head", "script",
+                        "style", "select", "nav"):
+            continue
+        kids = {}
+        for c in node.children:
+            if c.tag in ("script", "style"):
+                continue
+            key = (c.tag, c.classes()[0] if c.classes() else "")
+            kids.setdefault(key, []).append(c)
+        for (tag, cls), lst in kids.items():
+            if len(lst) < min_count:
+                continue
+            with_link = [x for x in lst if any(
+                d.tag == "a" and d.attrs.get("href") and
+                len(d.text().strip()) >= 2 for d in x.iter_all())]
+            if len(with_link) >= max(min_count, len(lst) * 0.6):
+                groups[id(node)] = (node, tag, cls, with_link)
+    return list(groups.values())
+
+
+def _item_field_rule(item, keywords, attr="text"):
+    for d in item.iter_all():
+        hay = " ".join(d.classes()) + " " + (d.attrs.get("id") or "")
+        if any(k in hay.lower() for k in keywords):
+            return f"{_rule_for(d, item)}@{attr}"
+    return ""
+
+
+def generate_source(site_url, keyword="我的", log=lambda s: None,
+                    timeout=20):
+    """自动分析网站生成书源。返回 (source_dict, report_lines)。"""
+    report = []
+    if not re.match(r"https?://", site_url):
+        site_url = "https://" + site_url
+    log(f"抓取首页 {site_url}")
+    status, html, final = fetch(site_url, timeout=timeout)
+    if status >= 400:
+        raise RuntimeError(f"首页 HTTP {status}")
+    root = parse_dom(html)
+    # 站名
+    site_name = ""
+    for d in root.iter_all():
+        if d.tag == "title":
+            site_name = re.split(r"[-_|—]", d.text())[0].strip()
+            break
+    if not site_name:
+        site_name = urlparse(final).netloc
+    base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
+    log(f"站名：{site_name}")
+    charset = "gbk" if re.search(r"charset=[\"']?gb", html[:4096], re.I) \
+        else None
+    form = _find_search_form(root, final)
+    if not form:
+        raise RuntimeError("首页未找到搜索表单（可能是JS渲染或无搜索功能）")
+    action, method, key_name, hidden = form
+    log(f"搜索表单：{method} {action} 参数={key_name}")
+    # 构建searchUrl
+    enc = quote(keyword.encode("gb18030")) if charset else quote(keyword)
+    params = dict(hidden)
+    params[key_name] = keyword
+    if method == "POST":
+        body_tpl = urlencode({**hidden, key_name: "{{key}}"},
+                             safe="{}")
+        opt = {"method": "POST", "body": body_tpl}
+        if charset:
+            opt["charset"] = charset
+        search_url = action + "," + json.dumps(opt, ensure_ascii=False)
+        s_status, s_html, s_final = fetch(
+            action, "POST", urlencode(params), 
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            charset, timeout)
+    else:
+        q = urlencode({**hidden, key_name: "{{key}}"}, safe="{}")
+        sep = "&" if "?" in action else "?"
+        search_url = action + sep + q
+        s_status, s_html, s_final = fetch(
+            action + sep + urlencode(params), charset=charset,
+            timeout=timeout)
+    if s_status >= 400:
+        raise RuntimeError(f"搜索请求 HTTP {s_status}")
+    s_root = parse_dom(s_html)
+    # 搜索结果列表：重复结构里挑含关键词/链接文本最长的一组
+    cands = _repeated_items(s_root)
+    if not cands:
+        raise RuntimeError("搜索页未识别到书籍列表结构")
+    def cand_score(c):
+        node, tag, cls, items = c
+        kw_hit = sum(1 for x in items if keyword in x.text())
+        avg_len = sum(len(x.text()) for x in items) / len(items)
+        return kw_hit * 100 + min(len(items), 30) + min(avg_len, 200) / 10
+    cands.sort(key=cand_score, reverse=True)
+    container, item_tag, item_cls, items = cands[0]
+    if item_cls:
+        book_list = f"{_rule_for(container, s_root)}@class.{item_cls}"
+    else:
+        book_list = f"{_rule_for(container, s_root)}@tag.{item_tag}"
+    first = items[0]
+    # 书名/链接：item内文本最长的链接
+    links = [d for d in first.iter_all()
+             if d.tag == "a" and d.attrs.get("href")]
+    links.sort(key=lambda a: len(a.text().strip()), reverse=True)
+    main_link = links[0]
+    if main_link.classes():
+        name_rule = f"class.{main_link.classes()[0]}@text"
+        url_rule = f"class.{main_link.classes()[0]}@href"
+    else:
+        # 用链接在item内的序号定位
+        idx = links.index(main_link)
+        name_rule = f"tag.a.{idx}@text" if idx else "tag.a@text"
+        url_rule = f"tag.a.{idx}@href" if idx else "tag.a@href"
+    book_url = urljoin(s_final, main_link.attrs["href"])
+    search_rules = {
+        "bookList": book_list, "name": name_rule, "author":
+        _item_field_rule(first, ("author", "writer")) + "##作者[:：]##"
+        if _item_field_rule(first, ("author", "writer")) else "",
+        "intro": _item_field_rule(first, ("intro", "desc", "summary")),
+        "kind": _item_field_rule(first, ("kind", "category", "type")),
+        "lastChapter": _item_field_rule(first, ("last", "new", "update")),
+        "coverUrl": "tag.img@src" if any(d.tag == "img"
+                                         for d in first.iter_all()) else "",
+        "bookUrl": url_rule, "wordCount": "", "checkKeyWord": keyword,
+    }
+    # 自验证搜索
+    v_items = eval_elements(s_root, book_list)
+    v_name = eval_string(v_items[0], name_rule, s_final) if v_items else ""
+    report.append(f"搜索验证：列表{len(v_items)}条，首条《{v_name}》")
+    log(report[-1])
+    # 详情页
+    log(f"抓取详情 {book_url}")
+    d_status, d_html, d_final = fetch(book_url, charset=charset,
+                                      timeout=timeout)
+    d_root = parse_dom(d_html)
+    info_rules = {
+        "name": _item_field_rule(d_root, ("bookname", "book-name",
+                                          "title")) or "tag.h1@text",
+        "author": (_item_field_rule(d_root, ("author", "writer")) +
+                   "##作者[:：]##") if _item_field_rule(
+                       d_root, ("author", "writer")) else "",
+        "intro": _item_field_rule(d_root, ("intro", "desc", "summary",
+                                           "book-intro")),
+        "kind": _item_field_rule(d_root, ("kind", "category")),
+        "lastChapter": _item_field_rule(d_root, ("last", "newest",
+                                                 "update")),
+        "coverUrl": "", "wordCount": "", "tocUrl": "",
+    }
+    # 目录链接或本页章节
+    toc_url, toc_rule = "", ""
+    for d in d_root.iter_all():
+        if d.tag == "a" and d.attrs.get("href") and \
+                any(k in d.text() for k in ("完整目录", "查看目录",
+                                            "开始阅读", "章节目录")):
+            toc_url = urljoin(d_final, d.attrs["href"])
+            toc_rule = f"text.{d.text().strip()[:10]}@href"
+            break
+    chapter_links = [d for d in d_root.iter_all()
+                     if d.tag == "a" and re.search(
+                         r"第.{1,8}[章节回卷]", d.text())]
+    if toc_url and len(chapter_links) < 10:
+        info_rules["tocUrl"] = toc_rule
+        log(f"目录页分离：{toc_url}")
+        t_status, t_html, t_final = fetch(toc_url, charset=charset,
+                                          timeout=timeout)
+        t_root = parse_dom(t_html)
+    else:
+        toc_url, t_root, t_final = d_final, d_root, d_final
+        log("详情页含目录")
+    # 目录规则
+    toc_cands = _repeated_items(t_root, min_count=5)
+    chapter_list, chapter_name, chapter_url = "", "tag.a@text", "tag.a@href"
+    best_toc = None
+    for node, tag, cls, lst in toc_cands:
+        hits = sum(1 for x in lst if re.search(r"第.{1,8}[章节回卷]",
+                                               x.text()))
+        if hits >= 5 and (best_toc is None or hits > best_toc[0]):
+            best_toc = (hits, node, tag, cls, lst)
+    first_chapter_url = ""
+    if best_toc:
+        hits, node, tag, cls, lst = best_toc
+        chapter_list = f"{_rule_for(node, t_root)}@" + \
+            (f"class.{cls}" if cls else f"tag.{tag}")
+        for x in lst:
+            a = next((d for d in x.iter_all()
+                      if d.tag == "a" and d.attrs.get("href")), None)
+            if a and re.search(r"第.{1,8}[章节回卷]", a.text()):
+                first_chapter_url = urljoin(t_final, a.attrs["href"])
+                break
+        # 章节顺序检测
+        nums = []
+        for x in lst:
+            m = re.search(r"第(\d+)[章节]", x.text())
+            if m:
+                nums.append(int(m.group(1)))
+        if len(nums) >= 2 and nums[0] > nums[-1]:
+            chapter_list = "-" + chapter_list
+            report.append("目录为倒序，已加 - 前缀")
+        v_toc = eval_elements(t_root, chapter_list)
+        report.append(f"目录验证：{len(v_toc)}章")
+        log(report[-1])
+    else:
+        report.append("目录未识别到章节列表，toc规则留空待手填")
+        log(report[-1])
+    # 正文
+    content_rules = {"content": "", "nextContentUrl": "",
+                     "replaceRegex": ""}
+    if first_chapter_url:
+        log(f"抓取正文 {first_chapter_url}")
+        c_status, c_html, c_final = fetch(first_chapter_url,
+                                          charset=charset,
+                                          timeout=timeout)
+        c_root = parse_dom(c_html)
+        best_node, best_len = None, 0
+        for d in c_root.iter_all():
+            if d.tag in ("div", "article", "section", "p"):
+                hay = (" ".join(d.classes()) + " " +
+                       (d.attrs.get("id") or "")).lower()
+                txt_len = len(d.text())
+                score = txt_len * (3 if any(
+                    k in hay for k in ("content", "chapter", "text",
+                                       "article")) else 1)
+                if score > best_len and txt_len > 200:
+                    best_node, best_len = d, score
+        if best_node is not None:
+            content_rules["content"] = \
+                f"{_rule_for(best_node, c_root)}@text"
+            v_text = eval_string(c_root, content_rules["content"],
+                                 c_final)
+            report.append(f"正文验证：取到{len(v_text)}字")
+            log(report[-1])
+        for d in c_root.iter_all():
+            if d.tag == "a" and "下一章" in d.text():
+                content_rules["nextContentUrl"] = "text.下一章@href"
+                break
+    source = {
+        "bookSourceName": site_name,
+        "bookSourceUrl": base,
+        "bookSourceGroup": "自制书源",
+        "bookSourceType": 0,
+        "bookSourceComment": "由阅读书源编辑器自动生成",
+        "customOrder": 0, "enabled": True, "enabledCookieJar": True,
+        "enabledExplore": False, "exploreUrl": "",
+        "respondTime": 180000, "weight": 0,
+        "searchUrl": search_url,
+        "ruleSearch": search_rules,
+        "ruleExplore": {"bookList": ""},
+        "ruleBookInfo": info_rules,
+        "ruleToc": {"chapterList": chapter_list,
+                    "chapterName": chapter_name,
+                    "chapterUrl": chapter_url, "nextTocUrl": ""},
+        "ruleContent": content_rules,
+    }
+    return source, report
+
+
+# ---------------- 圆角控件（与 IPTV管理 同款） ----------------
+    r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kw)
+
+
+def draw_round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """Canvas 圆角矩形（smooth 多边形，同 IPTV管理）。"""
+    r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kw)
+
+
+def apply_dark_titlebar(window):
+    """Windows 标题栏深色融合（DWM）：深色模式 + 标题栏色=顶栏色，
+    保留系统最小化/最大化/关闭；非 Windows / 旧系统降级不报错。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) \
+            or window.winfo_id()
+        dwm = ctypes.windll.dwmapi
+
+        def set_attr(attr, value):
+            v = ctypes.c_int(value)
+            return dwm.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+
+        def colorref(hex_color):
+            h = hex_color.lstrip("#")
+            r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+            return r | (g << 8) | (b << 16)  # COLORREF 为 BGR 序
+
+        ok = set_attr(20, 1) == 0          # IMMERSIVE_DARK_MODE (Win10 20H1+/Win11)
+        if not ok:
+            set_attr(19, 1)                # 旧版 Win10 属性号
+        set_attr(35, colorref(BG_HEAD))    # CAPTION_COLOR 标题栏底色
+        set_attr(36, colorref(TEXT))       # TEXT_COLOR 标题文字
+        set_attr(34, colorref(BORDER))     # BORDER_COLOR 窗口边框
+        return True
+    except Exception:
+        return False
+
+
+class RoundedScrollbar(tk.Canvas):
+    """自绘圆角滚动条（图2样式）：轨道比背景稍亮，滑块蓝色圆角。
+    接口兼容 tk.Scrollbar：command 回调 + set(first,last)。
+    支持拖动滑块、点击轨道翻页、滚轮。"""
+
+    def __init__(self, parent, orient="vertical", command=None, bg=BG):
+        self.orient = orient
+        self.command = command
+        self._first, self._last = 0.0, 1.0
+        self._drag = None
+        self._hover = False
+        thick = 14
+        super().__init__(
+            parent, width=thick if orient == "vertical" else 100,
+            height=100 if orient == "vertical" else thick,
+            bg=bg, highlightthickness=0, bd=0)
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag", None))
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Button-4>", self._wheel)
+        self.bind("<Button-5>", self._wheel)
+
+    def set(self, first, last):
+        try:
+            self._first, self._last = float(first), float(last)
+        except Exception:
+            return
+        self._draw()
+
+    def _set_hover(self, on):
+        self._hover = on
+        self._draw()
+
+    def _geom(self):
+        w, h = max(self.winfo_width(), 1), max(self.winfo_height(), 1)
+        length = h if self.orient == "vertical" else w
+        span = max(0.0, min(1.0, self._last - self._first))
+        thumb = max(28, int(length * span)) if span < 1 else length
+        start = int((length - thumb) * (
+            self._first / (1 - span) if span < 1 else 0))
+        return w, h, length, thumb, start
+
+    def _draw(self):
+        self.delete("all")
+        w, h, length, thumb, start = self._geom()
+        # 轨道：圆角、比背景稍亮
+        draw_round_rect(self, 1, 1, w - 1, h - 1, min(w, h) / 2 - 1,
+                        fill=SCROLL_TRACK, outline="", width=0)
+        if self._last - self._first >= 0.999:
+            return
+        fill = ACCENT_DARK if (self._hover or self._drag) else SCROLL_THUMB
+        if self.orient == "vertical":
+            draw_round_rect(self, 2, start + 2, w - 2, start + thumb - 2,
+                            (w - 4) / 2, fill=fill, outline="", width=0)
+        else:
+            draw_round_rect(self, start + 2, 2, start + thumb - 2, h - 2,
+                            (h - 4) / 2, fill=fill, outline="", width=0)
+
+    def _pos(self, e):
+        return e.y if self.orient == "vertical" else e.x
+
+    def _press(self, e):
+        if not self.command:
+            return
+        _w, _h, length, thumb, start = self._geom()
+        pos = self._pos(e)
+        if start <= pos <= start + thumb:
+            self._drag = pos - start
+        else:  # 点击轨道翻页
+            self.command("scroll", 1 if pos > start + thumb else -1,
+                         "pages")
+
+    def _motion(self, e):
+        if self._drag is None or not self.command:
+            return
+        _w, _h, length, thumb, _s = self._geom()
+        if length <= thumb:
+            return
+        frac = (self._pos(e) - self._drag) / (length - thumb)
+        span = self._last - self._first
+        self.command("moveto", max(0.0, min(1 - span, frac * (1 - span))))
+
+    def _wheel(self, e):
+        if not self.command:
+            return
+        if getattr(e, "num", None) == 4:
+            n = -3
+        elif getattr(e, "num", None) == 5:
+            n = 3
+        else:
+            n = int(-e.delta / 40) or (-1 if e.delta > 0 else 1)
+        self.command("scroll", n, "units")
+
+
+class DragGhost(tk.Toplevel):
+    """拖拽幽灵：半透明置顶跟随鼠标（图标+文字，不放大不倾斜）。
+    Windows/macOS 支持 -alpha；不支持时退化为不透明。"""
+
+    def __init__(self, parent, w, h, draw):
+        super().__init__(parent)
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.72)
+        except tk.TclError:
+            pass
+        cv = tk.Canvas(self, width=w, height=h, bg=BG,
+                       highlightthickness=0, bd=0)
+        cv.pack()
+        draw(cv)
+        self._gw, self._gh = w, h
+
+    def move(self, x_root, y_root, dx=None, dy=None):
+        dx = self._gw // 2 if dx is None else dx
+        dy = self._gh // 2 if dy is None else dy
+        self.geometry(f"+{int(x_root - dx)}+{int(y_root - dy)}")
+        self.lift()
+
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def _parent_bg(parent):
+    try:
+        return parent["bg"]
+    except Exception:
+        return BG
+
+
+class RoundedButton(tk.Canvas):
+    """圆角按钮（替代 tk.Button 的直角+白色 highlight 边框）。"""
+
+    def __init__(self, parent, text, command=None, primary=False,
+                 font_size=10, padx=16, height=34, radius=9):
+        self._font = tkfont.Font(family=FONT, size=font_size,
+                                 weight="bold" if primary else "normal")
+        w = self._font.measure(text) + padx * 2
+        super().__init__(parent, width=w, height=height,
+                         bg=_parent_bg(parent), highlightthickness=0,
+                         bd=0, cursor="hand2")
+        self._text, self._command = text, command
+        self._primary, self._radius = primary, radius
+        self._bw, self._bh = w, height  # 注意:不能用 self._w(tk内部控件路径)
+        self._rect = draw_round_rect(self, 1, 1, w - 1, height - 1, radius,
+                                     fill="", outline="")
+        self._label = self.create_text(w / 2, height / 2, text=text,
+                                       font=self._font)
+        self._paint()
+        self.bind("<Enter>", lambda e: self._paint(hover=True))
+        self.bind("<Leave>", lambda e: self._paint())
+        self.bind("<Button-1>", lambda e: self._command and self._command())
+
+    def _paint(self, hover=False):
+        if self._primary:
+            fill = ACCENT_DARK if hover else ACCENT
+            outline, fg = fill, "white"
+        else:
+            fill = SEL_BG if hover else BG_CHIP
+            outline = BORDER_HOVER if hover else BORDER
+            fg = TEXT
+        self.itemconfig(self._rect, fill=fill, outline=outline, width=1)
+        self.itemconfig(self._label, fill=fg)
+
+    def set_primary(self, on):
+        self._primary = bool(on)
+        self._paint()
+
+    def config(self, **kw):
+        if "text" in kw:
+            self._text = kw.pop("text")
+            self.itemconfig(self._label, text=self._text)
+        if kw:
+            return super().config(**kw)
+    configure = config
+
+
+class RoundedEntry(tk.Canvas):
+    """圆角输入框外框 + 内嵌 Entry（无白色边框，聚焦时柔和蓝边）。"""
+
+    def __init__(self, parent, width=30):
+        w = int(width * 7.4) + 24
+        h = 34
+        super().__init__(parent, width=w, height=h, bg=_parent_bg(parent),
+                         highlightthickness=0, bd=0)
+        self._h = h
+        self._rect = draw_round_rect(self, 1, 1, w - 1, h - 1, 9,
+                                     fill=BG_INPUT, outline=BORDER, width=1)
+        self._entry = tk.Entry(self, width=1, font=(FONT, 10),
+                               bg=BG_INPUT, fg=TEXT,
+                               insertbackground=TEXT, bd=0, relief="flat",
+                               highlightthickness=0,
+                               selectbackground=SEL_BG,
+                               selectforeground=TEXT)
+        self._win = self.create_window(12, h / 2, window=self._entry,
+                                       anchor="w", width=w - 24, height=22)
+        self._focused = False
+        self._entry.bind("<FocusIn>", lambda e: self._set_focus(True))
+        self._entry.bind("<FocusOut>", lambda e: self._set_focus(False))
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Button-1>", lambda e: self._entry.focus_set())
+
+    def _set_focus(self, on):
+        # 整个圆角外框高亮（四边），不只是右边
+        self._focused = on
+        self.itemconfig(self._rect,
+                        outline=ACCENT if on else BORDER,
+                        width=2 if on else 1)
+
+    def _on_configure(self, e):
+        if e.width > 4 and e.width != getattr(self, "_last_w", None):
+            self._last_w = e.width
+            tk.Canvas.delete(self, self._rect)
+            foc = getattr(self, "_focused", False)
+            self._rect = draw_round_rect(
+                self, 1, 1, e.width - 1, self._h - 1, 9, fill=BG_INPUT,
+                outline=ACCENT if foc else BORDER, width=2 if foc else 1)
+            self.tag_lower(self._rect)
+            self.itemconfigure(self._win, width=e.width - 24)
+
+    def get(self):
+        return self._entry.get()
+
+    def insert(self, index, text):
+        r = self._entry.insert(index, text)
+        self._entry.xview_moveto(0)  # 防长文本插入后首字被遮
+        return r
+
+    def delete(self, first, last=None):
+        return self._entry.delete(first, last)
+
+    def bind(self, seq=None, func=None, add=None):
+        # 键盘事件绑到内嵌 Entry（如搜索框 KeyRelease）
+        if seq and ("Key" in seq or "Focus" in seq):
+            return self._entry.bind(seq, func, add)
+        return super().bind(seq, func, add)
+
+    def focus_set(self):
+        self._entry.focus_set()
+
+
+
+class RoundedCombobox(tk.Canvas):
+    """圆角下拉框：整框聚焦高亮，可选也可输入新值。"""
+
+    def __init__(self, parent, values=(), width=30):
+        w = int(width * 7.4) + 24
+        h = 34
+        super().__init__(parent, width=w, height=h, bg=_parent_bg(parent),
+                         highlightthickness=0, bd=0)
+        self._h = h
+        self._focused = False
+        self._rect = draw_round_rect(self, 1, 1, w - 1, h - 1, 9,
+                                     fill=BG_INPUT, outline=BORDER, width=1)
+        self._box = ttk.Combobox(self, width=1, values=list(values),
+                                 style="Dark.TCombobox")
+        self._win = self.create_window(12, h / 2, window=self._box,
+                                       anchor="w", width=w - 24, height=24)
+        self._box.bind("<FocusIn>", lambda e: self._set_focus(True))
+        self._box.bind("<FocusOut>", lambda e: self._set_focus(False))
+        self.bind("<Configure>", self._on_configure)
+
+    def _set_focus(self, on):
+        self._focused = on
+        self.itemconfig(self._rect, outline=ACCENT if on else BORDER,
+                        width=2 if on else 1)
+
+    def _on_configure(self, e):
+        if e.width > 4 and e.width != getattr(self, "_last_w", None):
+            self._last_w = e.width
+            tk.Canvas.delete(self, self._rect)
+            self._rect = draw_round_rect(
+                self, 1, 1, e.width - 1, self._h - 1, 9, fill=BG_INPUT,
+                outline=ACCENT if self._focused else BORDER,
+                width=2 if self._focused else 1)
+            self.tag_lower(self._rect)
+            self.itemconfigure(self._win, width=e.width - 24)
+
+    def get(self):
+        return self._box.get()
+
+    def set(self, v):
+        self._box.set(v)
+
+    def insert(self, index, text):
+        self._box.insert(index, text)
+
+    def delete(self, first, last=None):
+        self._box.delete(first, last)
+
+
+class RoundedPanel(tk.Canvas):
+    """圆角面板：Canvas 画圆角底+深色细边，内嵌 Frame 放子控件。"""
+
+    def __init__(self, parent, fill=BG_PANEL, radius=14, padx=14, pady=10,
+                 expand_inner=False):
+        super().__init__(parent, bg=_parent_bg(parent),
+                         highlightthickness=0, bd=0, height=10)
+        self._fill, self._radius = fill, radius
+        self._padx, self._pady = padx, pady
+        self._expand = expand_inner
+        self._rect = None
+        self.inner = tk.Frame(self, bg=fill)
+        self._win = self.create_window(padx, pady, window=self.inner,
+                                       anchor="nw")
+        self.inner.bind("<Configure>", self._on_inner)
+        self.bind("<Configure>", self._on_configure)
+
+    def _sync_height(self):
+        if not self._expand:
+            h = self.inner.winfo_reqheight() + self._pady * 2
+            if h > self._pady * 2 and abs(h - self.winfo_height()) > 1:
+                self.config(height=h)
+
+    def _on_inner(self, e):
+        self._sync_height()
+
+    def _on_configure(self, e):
+        if e.width <= 4 or e.height <= 4:
+            return
+        if self._rect is not None:
+            tk.Canvas.delete(self, self._rect)
+        self._rect = draw_round_rect(self, 1, 1, e.width - 1, e.height - 1,
+                                     self._radius, fill=self._fill,
+                                     outline=BORDER, width=1)
+        self.tag_lower(self._rect)
+        if self._expand:
+            self.itemconfigure(self._win, width=e.width - self._padx * 2,
+                               height=e.height - self._pady * 2)
+        else:
+            # 只定宽，高度由 inner 自然高度决定（height=0 会塌陷）
+            self.itemconfigure(self._win, width=e.width - self._padx * 2)
+            self.after_idle(self._sync_height)
+
+
+class StatCard(tk.Canvas):
+    """顶部统计圆角卡；command 非空时可点击筛选，active 高亮。"""
+
+    def __init__(self, parent, title, fg, command=None):
+        w, h = 112, 62
+        super().__init__(parent, width=w, height=h, bg=_parent_bg(parent),
+                         highlightthickness=0, bd=0,
+                         cursor="hand2" if command else "")
+        self._rect = draw_round_rect(self, 1, 1, w - 1, h - 1, 12,
+                                     fill=BG_CARD, outline=BORDER, width=1)
+        self._num = self.create_text(
+            w / 2, 24, text="0", fill=fg,
+            font=tkfont.Font(family=FONT, size=16, weight="bold"))
+        self.create_text(w / 2, 47, text=title, fill=MUTED,
+                         font=tkfont.Font(family=FONT, size=8))
+        self._command = command
+        self._active = False
+        if command:
+            self.bind("<Button-1>", lambda e: command())
+            self.bind("<Enter>", lambda e: self._paint(hover=True))
+            self.bind("<Leave>", lambda e: self._paint())
+
+    def _paint(self, hover=False):
+        self.itemconfig(
+            self._rect,
+            fill=SEL_BG if self._active else BG_CARD,
+            outline=ACCENT if (self._active or hover) else BORDER,
+            width=2 if self._active else 1)
+
+    def set_active(self, on):
+        self._active = bool(on)
+        self._paint()
+
+    def config(self, **kw):
+        if "text" in kw:
+            self.itemconfig(self._num, text=kw.pop("text"))
+        if kw:
+            return super().config(**kw)
+    configure = config
+
+
+CARD_W, CARD_H = 180, 152
+
+
+class CardWall(tk.Frame):
+    """台标墙：Canvas 圆角卡片网格 + 滚动 + 自适应列数。分批渲染。"""
+
+    def __init__(self, parent, app, on_double, on_reorder=None,
+                 on_drop_group=None):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        self.on_double = on_double
+        self.on_reorder = on_reorder  # 回调(可见idx新顺序列表)
+        self.on_drop_group = on_drop_group  # 回调(idx,x_root,y_root)->bool
+        self._anim = {}       # idx -> after id
+        self._pos = {}        # idx -> (x,y) 当前 place 坐标
+        self._drag = None
+        self.entries = []
+        self.cards = {}            # idx -> {cv,rect,logo,badge}
+        self.selected = set()
+        self.cols = 0
+        self._token = 0
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
+        self.vsb = RoundedScrollbar(self, orient="vertical",
+                                    command=self.canvas.yview, bg=BG)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self._win = self.canvas.create_window((0, 0), window=self.inner,
+                                              anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._on_resize)
+        for w in (self.canvas, self.inner):
+            w.bind("<MouseWheel>", self._wheel)
+            w.bind("<Button-4>", self._wheel)
+            w.bind("<Button-5>", self._wheel)
+
+    def _wheel(self, e):
+        if getattr(e, "num", None) == 4:
+            self.canvas.yview_scroll(-3, "units")
+        elif getattr(e, "num", None) == 5:
+            self.canvas.yview_scroll(3, "units")
+        else:
+            self.canvas.yview_scroll(int(-e.delta / 40) or
+                                     (-1 if e.delta > 0 else 1), "units")
+
+    def _on_resize(self, e):
+        self.canvas.itemconfigure(self._win, width=e.width)
+        cols = max(1, (e.width - 8) // (CARD_W + 12))
+        if cols != self.cols:
+            self.cols = cols
+            self._relayout()
+
+    def render(self, entries):
+        self.entries = entries
+        self._token += 1
+        token = self._token
+        for c in self.cards.values():
+            c["cv"].destroy()
+        self.cards = {}
+        self.canvas.yview_moveto(0)
+        self._render_chunk(token, 0)
+
+    def _render_chunk(self, token, start):
+        if token != self._token:
+            return
+        end = min(len(self.entries), start + 90)
+        for pos in range(start, end):
+            self._make_card(self.entries[pos])
+        self._relayout()
+        if end < len(self.entries):
+            self.after(1, lambda: self._render_chunk(token, end))
+
+    def _slot_xy(self, pos):
+        return (6 + (pos % self.cols) * (CARD_W + 12),
+                6 + (pos // self.cols) * (CARD_H + 12))
+
+    def _relayout(self, skip_idx=None, gap_pos=None, animate=False):
+        if not self.cols:
+            w = self.canvas.winfo_width()
+            self.cols = max(1, (w - 8) // (CARD_W + 12)) if w > 50 else 6
+        pos = 0
+        for ent in self.entries:
+            if ent["idx"] == skip_idx:
+                continue
+            if gap_pos is not None and pos == gap_pos:
+                pos += 1
+            x, y = self._slot_xy(pos)
+            pos += 1
+            card = self.cards.get(ent["idx"])
+            if card is None:
+                continue
+            if animate:
+                self._slide(ent["idx"], x, y)
+            else:
+                card["cv"].place(x=x, y=y)
+                self._pos[ent["idx"]] = (x, y)
+        rows = (pos + self.cols - 1) // self.cols if pos else 0
+        self.inner.configure(
+            width=self.cols * (CARD_W + 12) + 6,
+            height=max(1, rows * (CARD_H + 12) + 6))
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _slide(self, idx, tx, ty, dur=180):
+        """卡片滑动让位动画（只动可见区，约180ms缓动）。"""
+        card = self.cards.get(idx)
+        if card is None:
+            return
+        sx, sy = self._pos.get(idx, (tx, ty))
+        if (sx, sy) == (tx, ty):
+            return
+        # 只动画视口附近卡片，远处直接落位（694张不卡）
+        top = self.canvas.canvasy(0) - CARD_H * 2
+        bot = self.canvas.canvasy(self.canvas.winfo_height()) + CARD_H * 2
+        if not (top <= sy <= bot or top <= ty <= bot):
+            card["cv"].place(x=tx, y=ty)
+            self._pos[idx] = (tx, ty)
+            return
+        old = self._anim.pop(idx, None)
+        if old:
+            self.after_cancel(old)
+        steps = 12
+
+        def frame(i=0):
+            if not card["cv"].winfo_exists():
+                return
+            i += 1
+            t = ease_out(i / steps)
+            x, y = sx + (tx - sx) * t, sy + (ty - sy) * t
+            card["cv"].place(x=x, y=y)
+            self._pos[idx] = (x, y)
+            if i < steps:
+                self._anim[idx] = self.after(dur // steps, frame, i)
+            else:
+                self._pos[idx] = (tx, ty)
+                self._anim.pop(idx, None)
+        frame()
+
+    def _make_card(self, ent):
+        idx = ent["idx"]
+        cv = tk.Canvas(self.inner, width=CARD_W, height=CARD_H, bg=BG,
+                       highlightthickness=0, bd=0, cursor="hand2")
+        rect = draw_round_rect(cv, 1, 1, CARD_W - 1, CARD_H - 1, 14,
+                               fill=BG_CARD, outline=BORDER, width=1)
+        # 台标区深蓝灰底（对齐空间）：比卡片稍亮，台标等比居中
+        logo_rect = draw_round_rect(cv, 12, 10, CARD_W - 12, 86, 10,
+                                    fill=LOGO_BG, outline="", width=0)
+        img = self.app.logo_image(ent.get("logo", ""), ent["name"], 132, 66)
+        if img:
+            logo_item = cv.create_image(CARD_W / 2, 48, image=img)
+            cv._img = img  # 防 GC
+        else:
+            logo_item = cv.create_text(
+                CARD_W / 2, 48, text=(ent["name"][:1] or "?"), fill=MUTED,
+                font=tkfont.Font(family=FONT, size=26, weight="bold"))
+        name = ent["name"] if len(ent["name"]) <= 14 else ent["name"][:13] + "…"
+        cv.create_text(CARD_W / 2, 102, text=name, fill=TEXT,
+                       font=tkfont.Font(family=FONT, size=10, weight="bold"))
+        sub = ent.get("sub") or ent.get("group", "")
+        cv.create_text(CARD_W / 2, 122, text=sub, fill=MUTED,
+                       font=tkfont.Font(family=FONT, size=8))
+        badge_item = cv.create_text(
+            CARD_W / 2, 140, text=ent.get("badge", ""),
+            fill=ent.get("badge_fg", MUTED),
+            font=tkfont.Font(family=FONT, size=8, weight="bold"))
+        cv.bind("<Button-1>", lambda e, i=idx: self._press(e, i))
+        cv.bind("<B1-Motion>", self._drag_motion)
+        cv.bind("<ButtonRelease-1>", self._drag_release)
+        cv.bind("<Double-Button-1>", lambda e, i=idx: self.on_double(i))
+        cv.bind("<MouseWheel>", self._wheel)
+        cv.bind("<Button-4>", self._wheel)
+        cv.bind("<Button-5>", self._wheel)
+        cv.bind("<Enter>", lambda e, i=idx: self._hover(i, True))
+        cv.bind("<Leave>", lambda e, i=idx: self._hover(i, False))
+        self.cards[idx] = {"cv": cv, "rect": rect, "logo": logo_item,
+                           "logo_rect": logo_rect, "badge": badge_item}
+        self._paint_card(idx)
+
+    def _paint_card(self, idx, hover=False):
+        card = self.cards.get(idx)
+        if card is None:
+            return
+        sel = idx in self.selected
+        # 悬停整卡高亮：卡片底+台标区整体提亮，边框同步（非局部）
+        card["cv"].itemconfig(
+            card["rect"],
+            fill=BG_CARD_HOVER if (hover or sel) else BG_CARD,
+            outline=ACCENT if sel else (BORDER_HOVER if hover else BORDER),
+            width=2 if sel else 1)
+        if card.get("logo_rect") is not None:
+            card["cv"].itemconfig(
+                card["logo_rect"],
+                fill=LOGO_BG_HOVER if (hover or sel) else LOGO_BG)
+
+    def _hover(self, idx, on):
+        self._paint_card(idx, hover=on)
+
+    def _click(self, e, idx):
+        if e.state & 0x0004:  # Ctrl 多选
+            self.selected.symmetric_difference_update({idx})
+        else:
+            self.selected = {idx}
+        self._paint_selection()
+
+    def _press(self, e, idx):
+        self._click(e, idx)
+        card = self.cards.get(idx)
+        self._drag = {"idx": idx, "x": e.x_root, "y": e.y_root,
+                      "active": False,
+                      "order": [x["idx"] for x in self.entries],
+                      "target": None, "ghost": None,
+                      "dx": e.x, "dy": e.y}
+
+    def _make_ghost(self, ent):
+        def draw(cv):
+            draw_round_rect(cv, 1, 1, CARD_W - 1, CARD_H - 1, 14,
+                            fill=BG_CARD, outline=ACCENT, width=2)
+            draw_round_rect(cv, 12, 10, CARD_W - 12, 86, 10,
+                            fill=LOGO_BG, outline="", width=0)
+            img = self.app.logo_image(ent.get("logo", ""), ent["name"],
+                                      132, 66)
+            if img:
+                cv.create_image(CARD_W / 2, 48, image=img)
+                cv._img = img
+            else:
+                cv.create_text(CARD_W / 2, 48,
+                               text=(ent["name"][:1] or "?"), fill=MUTED,
+                               font=tkfont.Font(family=FONT, size=26,
+                                                weight="bold"))
+            name = ent["name"] if len(ent["name"]) <= 14 \
+                else ent["name"][:13] + "…"
+            cv.create_text(CARD_W / 2, 102, text=name, fill=TEXT,
+                           font=tkfont.Font(family=FONT, size=10,
+                                            weight="bold"))
+            cv.create_text(CARD_W / 2, 122,
+                           text=ent.get("sub") or ent.get("group", ""),
+                           fill=MUTED,
+                           font=tkfont.Font(family=FONT, size=8))
+        return DragGhost(self, CARD_W, CARD_H, draw)
+
+    def _drag_motion(self, e):
+        d = self._drag
+        if not d or not self.on_reorder or not self.cols:
+            return
+        if not d["active"]:
+            if abs(e.x_root - d["x"]) + abs(e.y_root - d["y"]) < 8:
+                return
+            d["active"] = True
+            ent = next(x for x in self.entries if x["idx"] == d["idx"])
+            d["ghost"] = self._make_ghost(ent)
+            card = self.cards.get(d["idx"])
+            if card:
+                card["cv"].place_forget()  # 原位不留占位，网格立即合拢
+            d["target"] = d["order"].index(d["idx"])
+            self._relayout(skip_idx=d["idx"], gap_pos=d["target"],
+                           animate=True)
+        d["ghost"].move(e.x_root, e.y_root, d["dx"], d["dy"])
+        # 实时落点：指针所在格，其他卡滑动让位留空隙
+        ix = e.x_root - self.inner.winfo_rootx()
+        iy = e.y_root - self.inner.winfo_rooty()
+        col = max(0, min(self.cols - 1, int(ix // (CARD_W + 12))))
+        row = max(0, int(iy // (CARD_H + 12)))
+        target = max(0, min(len(d["order"]) - 1, row * self.cols + col))
+        if target != d["target"]:
+            d["target"] = target
+            self._relayout(skip_idx=d["idx"], gap_pos=target,
+                           animate=True)
+
+    def _drag_release(self, e):
+        d, self._drag = self._drag, None
+        if not d or not d.get("active"):
+            return
+        if d.get("ghost"):
+            d["ghost"].destroy()
+        # 跨组：松手在分组 chip 上则改分组
+        if self.on_drop_group and \
+                self.on_drop_group(d["idx"], e.x_root, e.y_root):
+            return
+        order = [x for x in d["order"] if x != d["idx"]]
+        order.insert(d["target"], d["idx"])
+        by_idx = {x["idx"]: x for x in self.entries}
+        self.entries = [by_idx[i] for i in order]
+        self._relayout(animate=True)
+        if self.on_reorder:
+            self.on_reorder(order)
+        self._paint_selection()
+
+    def _paint_selection(self):
+        for idx in self.cards:
+            self._paint_card(idx)
+
+    def set_selected(self, idxs):
+        self.selected = set(idxs)
+        self._paint_selection()
+
+    def update_logo(self, logo):
+        """图标下载完成后刷新用到该 logo 的卡片（不整墙重渲染）。"""
+        for ent in self.entries:
+            if ent.get("logo") != logo:
+                continue
+            card = self.cards.get(ent["idx"])
+            if card is None:
+                continue
+            img = self.app.logo_image(logo, ent["name"], 132, 66)
+            if img:
+                cv = card["cv"]
+                cv.delete(card["logo"])
+                card["logo"] = cv.create_image(CARD_W / 2, 48, image=img)
+                cv._img = img
+
+    def update_badge(self, idx, badge, fg):
+        ent = next((x for x in self.entries if x["idx"] == idx), None)
+        if ent is not None:
+            ent["badge"], ent["badge_fg"] = badge, fg
+        card = self.cards.get(idx)
+        if card is not None:
+            card["cv"].itemconfig(card["badge"], text=badge, fill=fg)
+
+
+class ChipRow(tk.Frame):
+    """横向滚动的分组筛选圆角 chips。
+    分组管理：＋新增、双击改名、右键删除/改名、拖拽排序
+    （「全部分组」固定首位不可改）。回调均可空。"""
+
+    def __init__(self, parent, on_pick, on_add=None, on_rename=None,
+                 on_delete=None, on_reorder=None):
+        super().__init__(parent, bg=BG_PANEL)
+        self.on_pick = on_pick
+        self.on_add, self.on_rename = on_add, on_rename
+        self.on_delete, self.on_reorder = on_delete, on_reorder
+        self.groups = []
+        self._chip_drag = None
+        self.value = "全部分组"
+        self.buttons = {}
+        self.canvas = tk.Canvas(self, bg=BG_PANEL, height=36,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack(fill="x", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=BG_PANEL)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.xview_scroll(
+            int(-e.delta / 40) or (-1 if e.delta > 0 else 1), "units"))
+
+    def set_groups(self, groups):
+        self.groups = list(groups)
+        for b in self.buttons.values():
+            b.destroy()
+        self.buttons = {}
+        if self.value not in groups:
+            self.value = "全部分组"
+        for g in groups:
+            b = self._make_chip(g)
+            b.pack(side="left", padx=3, pady=4)
+            self.buttons[g] = b
+        if self.on_add:
+            b = self._make_chip("＋ 分组", add=True)
+            b.pack(side="left", padx=3, pady=4)
+            self.buttons["__add__"] = b
+        self._paint()
+
+    def _make_chip(self, g, add=False):
+        f = tkfont.Font(family=FONT, size=9)
+        w = f.measure(g) + 28
+        h = 28
+        cv = tk.Canvas(self.inner, width=w, height=h, bg=BG_PANEL,
+                       highlightthickness=0, bd=0, cursor="hand2")
+        cv._rect = draw_round_rect(cv, 1, 1, w - 1, h - 1, 14,
+                                   fill=BG_CHIP, outline=BORDER, width=1)
+        cv._label = cv.create_text(w / 2, h / 2, text=g, fill=MUTED, font=f)
+        if add:
+            cv.bind("<Button-1>", lambda e: self.on_add and self.on_add())
+        else:
+            cv.bind("<Button-1>", lambda e, v=g: self._chip_press(e, v))
+            cv.bind("<B1-Motion>", self._chip_motion)
+            cv.bind("<ButtonRelease-1>", self._chip_release)
+            if g != "全部分组":
+                cv.bind("<Double-Button-1>",
+                        lambda e, v=g: self.on_rename and self.on_rename(v))
+                cv.bind("<Button-3>", lambda e, v=g: self._chip_menu(e, v))
+        cv.bind("<Enter>", lambda e, v=g: self._hover(v, True))
+        cv.bind("<Leave>", lambda e, v=g: self._hover(v, False))
+        return cv
+
+    def _chip_menu(self, e, g):
+        menu = tk.Menu(self, tearoff=0, bg=BG_CARD, fg=TEXT,
+                       activebackground=SEL_BG, activeforeground=TEXT,
+                       bd=0)
+        menu.add_command(label=f"重命名分组「{g}」",
+                         command=lambda: self.on_rename and self.on_rename(g))
+        menu.add_command(label=f"删除分组「{g}」",
+                         command=lambda: self.on_delete and self.on_delete(g))
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def _chip_press(self, e, g):
+        self.pick(g)
+        if g != "全部分组" and self.on_reorder:
+            b = self.buttons.get(g)
+            self._chip_drag = {"g": g, "x": e.x_root, "y": e.y_root,
+                               "active": False, "ghost": None,
+                               "dx": e.x, "dy": e.y,
+                               "w": b.winfo_width() if b else 80,
+                               "order": [x for x in self.groups
+                                         if x != "全部分组"]}
+
+    def _chip_positions(self, order, skip=None, gap=None):
+        """计算 chips 目标 x（全部分组固定首位）。"""
+        xs, x = {}, 3
+        seq = ["全部分组"] + [g for g in order if g != skip]
+        for i, g in enumerate(seq):
+            if gap is not None and i - 1 == gap and g != "全部分组":
+                x += self._chip_drag["w"] + 6
+            xs[g] = x
+            b = self.buttons.get(g)
+            x += (b.winfo_width() if b else 80) + 6
+        return xs
+
+    def _chip_slide(self, xs):
+        for g, tx in xs.items():
+            b = self.buttons.get(g)
+            if b is None:
+                continue
+            sx = b.winfo_x()
+            if sx == tx:
+                b.place(x=tx, y=4)
+                continue
+            steps = 10
+
+            def frame(i=0, b=b, sx=sx, tx=tx):
+                if not b.winfo_exists():
+                    return
+                i += 1
+                b.place(x=sx + (tx - sx) * ease_out(i / steps), y=4)
+                if i < steps:
+                    self.after(16, frame, i)
+            frame()
+
+    def _chip_motion(self, e):
+        d = self._chip_drag
+        if not d:
+            return
+        if not d["active"]:
+            if abs(e.x_root - d["x"]) + abs(e.y_root - d["y"]) < 8:
+                return
+            d["active"] = True
+            w, h = d["w"], 28
+
+            def draw(cv, g=d["g"], w=w, h=h):
+                draw_round_rect(cv, 1, 1, w - 1, h - 1, 14,
+                                fill=BG_CHIP, outline=ACCENT, width=2,
+                                dash=(5, 3))
+                cv.create_text(w / 2, h / 2, text=g, fill=TEXT,
+                               font=tkfont.Font(family=FONT, size=9))
+            d["ghost"] = DragGhost(self, w, h, draw)
+            b = self.buttons.get(d["g"])
+            if b:
+                b.place_forget()
+            for g in self.buttons:
+                if g != d["g"]:
+                    bb = self.buttons[g]
+                    bb.pack_forget()
+                    bb.place(x=bb.winfo_x(), y=4)
+            d["gap"] = d["order"].index(d["g"])
+            self._chip_slide(self._chip_positions(
+                d["order"], skip=d["g"], gap=d["gap"]))
+        d["ghost"].move(e.x_root, e.y_root, d["dx"], d["dy"])
+        # 落点：指针 x 对应槽位
+        ix = e.x_root - self.inner.winfo_rootx()
+        xs = self._chip_positions(d["order"], skip=d["g"])
+        slots = sorted((xs[g], g) for g in d["order"] if g != d["g"])
+        gap = sum(1 for x, _ in slots if ix > x)
+        gap = max(0, min(len(d["order"]) - 1, gap))
+        if gap != d.get("gap"):
+            d["gap"] = gap
+            self._chip_slide(self._chip_positions(
+                d["order"], skip=d["g"], gap=gap))
+
+    def _chip_release(self, e):
+        d, self._chip_drag = self._chip_drag, None
+        if not d or not d.get("active"):
+            return
+        if d.get("ghost"):
+            d["ghost"].destroy()
+        order = [x for x in d["order"] if x != d["g"]]
+        order.insert(d.get("gap", len(order)), d["g"])
+        self.set_groups(["全部分组"] + order)
+        if self.on_reorder:
+            self.on_reorder(order)
+
+    def _hover(self, g, on):
+        if g == self.value:
+            return
+        b = self.buttons.get(g)
+        if b is not None:
+            b.itemconfig(b._rect, fill=SEL_BG if on else BG_CHIP,
+                         outline=BORDER_HOVER if on else BORDER)
+
+    def pick(self, v):
+        changed = v != self.value
+        self.value = v
+        self._paint()
+        if changed:
+            self.on_pick()
+
+    def _paint(self):
+        for g, b in self.buttons.items():
+            on = g == self.value
+            b.itemconfig(b._rect, fill=ACCENT if on else BG_CHIP,
+                         outline=ACCENT if on else BORDER)
+            b.itemconfig(b._label, fill="white" if on else MUTED)
+
+    def get(self):
+        return self.value
+
+
+
+# ---------------- 书源列表面板（书源库/书源导入共用） ----------------
+class SourcePanel(tk.Frame):
+    def __init__(self, parent, app, kind):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        self.kind = kind            # lib / imp
+        self.group_value = "全部分组"
+        self.stat_filter = None     # ok/fail/unknown/dup/libdup
+        self.visible = []
+        self._build()
+
+    @property
+    def sources(self):
+        return self.app.lib_sources if self.kind == "lib" \
+            else self.app.imp_sources
+
+    @property
+    def group_order(self):
+        return self.app.lib_group_order if self.kind == "lib" \
+            else self.app.imp_group_order
+
+    def _build(self):
+        app = self.app
+        bar = app.panel(self)
+        if self.kind == "lib":
+            app.btn(bar, "＋ 新增书源", lambda: app.edit_source(self, None),
+                    True).pack(side="left", padx=4)
+            app.btn(bar, "编辑选中", self.edit_selected).pack(
+                side="left", padx=4)
+            app.btn(bar, "删除选中", self.delete_selected).pack(
+                side="left", padx=4)
+            app.btn(bar, "查重", self.show_dups).pack(side="left", padx=4)
+            self.test_btn = app.btn(bar, "有效性检验", self.start_test,
+                                    True)
+            self.test_btn.pack(side="left", padx=4)
+            app.btn(bar, "检验选中",
+                    lambda: self.start_test(selected_only=True)).pack(
+                        side="left", padx=4)
+            app.btn(bar, "停止", app.stop_test).pack(side="left", padx=4)
+            app.btn(bar, "导出JSON", self.export_json).pack(
+                side="left", padx=4)
+            app.btn(bar, "导出选中",
+                    lambda: self.export_json(selected_only=True)).pack(
+                        side="left", padx=4)
+        else:
+            app.btn(bar, "导入本地书源", self.import_local, True).pack(
+                side="left", padx=4)
+            self.url_entry = app.entry(bar, width=34)
+            self.url_entry.pack(side="left", padx=(8, 4))
+            self.url_entry.insert(0, "https://")
+            app.btn(bar, "导入在线书源", self.import_online).pack(
+                side="left", padx=4)
+            app.btn(bar, "编辑选中", self.edit_selected).pack(
+                side="left", padx=4)
+            app.btn(bar, "删除选中", self.delete_selected).pack(
+                side="left", padx=4)
+            app.btn(bar, "清空", self.clear_all).pack(side="left", padx=4)
+        bar2 = app.panel(self)
+        if self.kind == "imp":
+            app.btn(bar2, "查重", self.show_dups).pack(side="left", padx=4)
+            app.btn(bar2, "与书源库查重", self.check_lib_dup,
+                    True).pack(side="left", padx=4)
+            self.test_btn = app.btn(bar2, "有效性检验", self.start_test)
+            self.test_btn.pack(side="left", padx=4)
+            app.btn(bar2, "检验选中",
+                    lambda: self.start_test(selected_only=True)).pack(
+                        side="left", padx=4)
+            app.btn(bar2, "停止", app.stop_test).pack(side="left", padx=4)
+            app.btn(bar2, "合并选中到书源库", self.merge_selected,
+                    True).pack(side="left", padx=4)
+            app.btn(bar2, "合并全部非重复", self.merge_all).pack(
+                side="left", padx=4)
+            app.label(bar2, "并发", muted=True).pack(side="left",
+                                                     padx=(12, 2))
+            ttk.Spinbox(bar2, from_=1, to=64, width=5,
+                        textvariable=app.workers_var,
+                        style="Dark.TSpinbox").pack(side="left")
+            app.label(bar2, "超时秒", muted=True).pack(side="left",
+                                                       padx=(8, 2))
+            ttk.Spinbox(bar2, from_=3, to=60, width=5,
+                        textvariable=app.timeout_var,
+                        style="Dark.TSpinbox").pack(side="left")
+        else:
+            app.label(bar2, "搜索", bold=True).pack(side="left")
+            self.search_entry = app.entry(bar2, width=26)
+            self.search_entry.pack(side="left", padx=6)
+            self.search_entry.bind("<KeyRelease>",
+                                   lambda e: self.refresh())
+            app.label(bar2, "状态", bold=True).pack(side="left",
+                                                    padx=(10, 4))
+            self.status_combo = ttk.Combobox(
+                bar2, width=10, state="readonly", style="Dark.TCombobox",
+                values=["全部", "有效", "失效", "需JS判定", "未测试",
+                        "重复"])
+            self.status_combo.set("全部")
+            self.status_combo.pack(side="left")
+            self.status_combo.bind("<<ComboboxSelected>>",
+                                   lambda e: self.refresh())
+            app.btn(bar2, "删除失效项", self.delete_failed).pack(
+                side="left", padx=10)
+            app.label(bar2, "并发", muted=True).pack(side="left",
+                                                     padx=(6, 2))
+            ttk.Spinbox(bar2, from_=1, to=64, width=5,
+                        textvariable=app.workers_var,
+                        style="Dark.TSpinbox").pack(side="left")
+            app.label(bar2, "超时秒", muted=True).pack(side="left",
+                                                       padx=(8, 2))
+            ttk.Spinbox(bar2, from_=3, to=60, width=5,
+                        textvariable=app.timeout_var,
+                        style="Dark.TSpinbox").pack(side="left")
+            app.label(bar2, "视图", muted=True).pack(side="left",
+                                                     padx=(12, 4))
+            self._view_toggle(bar2)
+            app.label(bar2, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序",
+                      muted=True, size=9).pack(side="left", padx=8)
+        if self.kind == "imp":
+            filt = app.panel(self)
+            row = tk.Frame(filt, bg=BG_PANEL)
+            row.pack(fill="x")
+            app.label(row, "搜索", bold=True).pack(side="left")
+            self.search_entry = app.entry(row, width=26)
+            self.search_entry.pack(side="left", padx=6)
+            self.search_entry.bind("<KeyRelease>",
+                                   lambda e: self.refresh())
+            app.label(row, "状态", bold=True).pack(side="left",
+                                                   padx=(10, 4))
+            self.status_combo = ttk.Combobox(
+                row, width=10, state="readonly", style="Dark.TCombobox",
+                values=["全部", "有效", "失效", "需JS判定", "未测试",
+                        "重复", "与库重复"])
+            self.status_combo.set("全部")
+            self.status_combo.pack(side="left")
+            self.status_combo.bind("<<ComboboxSelected>>",
+                                   lambda e: self.refresh())
+            app.btn(row, "删除失效项", self.delete_failed).pack(
+                side="left", padx=10)
+            app.label(row, "视图", muted=True).pack(side="left",
+                                                    padx=(6, 4))
+            self._view_toggle(row)
+            app.label(row, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序",
+                      muted=True, size=9).pack(side="left", padx=8)
+            self.chips_parent = filt
+        else:
+            self.chips_parent = bar2.master.master \
+                if False else self._chips_host(bar2)
+        self.chips = ChipRow(
+            self.chips_parent, self._chip_pick,
+            on_add=self.group_add, on_rename=self.group_rename,
+            on_delete=self.group_delete, on_reorder=self.group_reorder)
+        self.chips.pack(fill="x", pady=(6, 0))
+        self.wall = CardWall(
+            self, app, lambda i: app.edit_source(self, i),
+            on_reorder=self.reorder_visible,
+            on_drop_group=self.drop_on_group)
+        self.wall.pack(fill="both", expand=True, padx=12, pady=6)
+        cols = [("name", "书源名称"), ("group", "分组"),
+                ("type", "类型"), ("status", "状态"),
+                ("resp", "响应(ms)"), ("info", "检验说明"),
+                ("url", "书源URL")]
+        self.tree_wrap, self.tree = app.tree(
+            self, cols,
+            {"name": 200, "group": 140, "type": 70, "status": 90,
+             "resp": 90, "info": 260, "url": 360},
+            settings_key=self.kind)
+        for st, fg in (("ok", OK_FG), ("fail", FAIL_FG),
+                       ("testing", TESTING_FG), ("pending", MUTED),
+                       ("unknown", WARN_FG), ("dup", WARN_FG),
+                       ("libdup", WARN_FG)):
+            self.tree.tag_configure(st, foreground=fg)
+        self.tree.bind("<Double-1>", lambda e: self.edit_selected())
+        self._bind_tree_drag()
+        p = app.panel(self)
+        self.progress = ttk.Progressbar(
+            p, mode="determinate", style="Dark.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", pady=(2, 2))
+
+    def _chips_host(self, bar2):
+        # 书源库页签：chips 放在筛选面板下方单独一行
+        host = self.app.panel(self)
+        return host
+
+    def _view_toggle(self, parent):
+        var = tk.StringVar(value="卡片")
+        box = ttk.Combobox(parent, width=7, state="readonly",
+                           textvariable=var, values=["卡片", "列表"],
+                           style="Dark.TCombobox")
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>",
+                 lambda e: self._set_view(var.get()))
+
+    def _set_view(self, mode):
+        if mode == "卡片":
+            self.tree_wrap.pack_forget()
+            self.wall.pack(fill="both", expand=True, padx=12, pady=6)
+        else:
+            self.wall.pack_forget()
+            self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
+
+    # ---------- 状态/徽标 ----------
+    def status_of(self, idx):
+        src = self.sources[idx]
+        if idx in self.app.dups_of(self.kind):
+            return "dup"
+        if self.kind == "imp" and idx in self.app.lib_dups:
+            return "libdup"
+        st = self.app.status.get(src_key(src), {})
+        return st.get("status", "pending")
+
+    def badge_of(self, idx):
+        st = self.status_of(idx)
+        fg = {"ok": OK_FG, "fail": FAIL_FG, "testing": TESTING_FG,
+              "unknown": WARN_FG, "dup": WARN_FG, "libdup": WARN_FG}.get(
+                  st, MUTED)
+        return STATUS_TEXT.get(st, st), fg
+
+    # ---------- 刷新 ----------
+    def ordered_groups(self):
+        present = set()
+        for s in self.sources:
+            present.update(groups_of(s))
+        order = [g for g in dict.fromkeys(self.group_order)
+                 if g in present]
+        rest = sorted(g for g in present if g not in order)
+        return order + rest
+
+    def refresh(self):
+        groups = ["全部分组"] + self.ordered_groups()
+        self.chips.set_groups(groups)
+        self.group_value = self.chips.get()
+        kw = self.search_entry.get().strip().lower()
+        status_sel = self.status_combo.get()
+        self.visible = []
+        for i, s in enumerate(self.sources):
+            if self.group_value != "全部分组" and \
+                    self.group_value not in groups_of(s):
+                continue
+            if kw and kw not in (s.get("bookSourceName") or "").lower() \
+                    and kw not in (s.get("bookSourceUrl") or "").lower() \
+                    and kw not in (s.get("bookSourceGroup") or "").lower():
+                continue
+            st = self.status_of(i)
+            if self.stat_filter and st != self.stat_filter:
+                continue
+            if status_sel != "全部" and \
+                    STATUS_TEXT.get(st) != status_sel:
+                continue
+            self.visible.append(i)
+        entries = []
+        for i in self.visible:
+            s = self.sources[i]
+            badge, fg = self.badge_of(i)
+            entries.append({
+                "idx": i, "name": s.get("bookSourceName") or "(未命名)",
+                "group": s.get("bookSourceGroup") or "未分组",
+                "sub": f"{TYPE_TEXT.get(s.get('bookSourceType', 0), '?')}"
+                       f" · {s.get('bookSourceGroup') or '未分组'}",
+                "badge": badge, "badge_fg": fg, "logo": ""})
+        self.wall.render(entries)
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for i in self.visible:
+            s = self.sources[i]
+            st = self.app.status.get(src_key(s), {})
+            self.tree.insert("", "end", iid=str(i), text="",
+                             values=(
+                                 s.get("bookSourceName") or "",
+                                 s.get("bookSourceGroup") or "未分组",
+                                 TYPE_TEXT.get(
+                                     s.get("bookSourceType", 0), "?"),
+                                 STATUS_TEXT.get(self.status_of(i), ""),
+                                 st.get("ms", ""), st.get("info", ""),
+                                 s.get("bookSourceUrl") or ""),
+                             tags=(self.status_of(i),))
+        self.app.update_stats()
+
+    def _chip_pick(self):
+        self.group_value = self.chips.get()
+        self.refresh()
+
+    # ---------- 选择 ----------
+    def selected_idxs(self):
+        sel = set(self.wall.selected)
+        for iid in self.tree.selection():
+            try:
+                sel.add(int(iid))
+            except ValueError:
+                pass
+        return sorted(i for i in sel if i < len(self.sources))
+
+    def edit_selected(self):
+        sel = self.selected_idxs()
+        if sel:
+            self.app.edit_source(self, sel[0])
+        else:
+            self.app.set_status("先选中一个书源")
+
+    def delete_selected(self):
+        sel = self.selected_idxs()
+        if not sel:
+            self.app.set_status("先选中要删除的书源")
+            return
+        if not messagebox.askyesno(
+                "删除书源", f"确定删除选中的 {len(sel)} 个书源？"):
+            return
+        for i in sorted(sel, reverse=True):
+            del self.sources[i]
+        self.wall.selected = set()
+        self.after_change(f"已删除 {len(sel)} 个书源")
+
+    def delete_failed(self):
+        idxs = [i for i in range(len(self.sources))
+                if self.status_of(i) == "fail"]
+        if not idxs:
+            self.app.set_status("没有失效项")
+            return
+        if not messagebox.askyesno(
+                "删除失效项", f"确定删除 {len(idxs)} 个失效书源？"):
+            return
+        for i in sorted(idxs, reverse=True):
+            del self.sources[i]
+        self.after_change(f"已删除 {len(idxs)} 个失效书源")
+
+    def clear_all(self):
+        if self.sources and messagebox.askyesno(
+                "清空", f"清空导入列表的 {len(self.sources)} 个书源？"):
+            self.sources.clear()
+            self.app.lib_dups = set()
+            self.after_change("导入列表已清空")
+
+    def after_change(self, msg=""):
+        if self.kind == "lib":
+            self.app.save_library()
+        self.app.recompute_dups()
+        self.refresh()
+        if msg:
+            self.app.set_status(msg)
+
+    # ---------- 排序 ----------
+    def reorder_visible(self, new_order):
+        positions = list(self.visible)
+        items = [self.sources[i] for i in new_order]
+        for pos, item in zip(positions, items):
+            self.sources[pos] = item
+        if self.kind == "lib":
+            self.app.save_library()
+        self.app.set_status("排序已更新")
+
+    def _bind_tree_drag(self):
+        state = {}
+
+        def press(e):
+            iid = self.tree.identify_row(e.y)
+            state["iid"] = iid
+
+        def motion(e):
+            iid = self.tree.identify_row(e.y)
+            if not iid or not state.get("iid") or iid == state["iid"]:
+                return
+            order = [int(x) for x in self.tree.get_children()]
+            src = int(state["iid"])
+            dst = order.index(int(iid))
+            order.remove(src)
+            order.insert(dst, src)
+            self.reorder_visible(order)
+            self.refresh()
+            self.tree.selection_set(str(src))
+            state["iid"] = str(src)
+
+        self.tree.bind("<Button-1>", press, add="+")
+        self.tree.bind("<B1-Motion>", motion, add="+")
+
+    def drop_on_group(self, idx, x_root, y_root):
+        for g, b in self.chips.buttons.items():
+            if g in ("全部分组", "__add__"):
+                continue
+            bx, by = b.winfo_rootx(), b.winfo_rooty()
+            if bx <= x_root <= bx + b.winfo_width() and \
+                    by <= y_root <= by + b.winfo_height():
+                self.sources[idx]["bookSourceGroup"] = g
+                self.after_change(
+                    f"「{self.sources[idx].get('bookSourceName')}」"
+                    f"已移到分组 {g}")
+                return True
+        return False
+
+    # ---------- 分组管理 ----------
+    def group_add(self):
+        name = self.app.ask_text("新增分组", "分组名称")
+        if not name:
+            return
+        if name not in self.group_order:
+            self.group_order.append(name)
+        # 新分组暂无书源时用一个占位记忆：直接切到该分组提示
+        self.app.set_status(f"分组「{name}」已创建，拖拽卡片到分组"
+                            "标签或编辑书源分组即可归入")
+        if self.kind == "lib":
+            self.app.save_library()
+        self.refresh()
+
+    def group_rename(self, old):
+        new = self.app.ask_text("重命名分组", f"「{old}」改为", old)
+        if not new or new == old:
+            return
+        for s in self.sources:
+            parts = [new if p == old else p for p in groups_of(s)]
+            s["bookSourceGroup"] = ",".join(
+                p for p in parts if p != "未分组")
+        order = self.group_order
+        for i, g in enumerate(order):
+            if g == old:
+                order[i] = new
+        self.after_change(f"分组已改名：{old} → {new}")
+
+    def group_delete(self, group):
+        n = sum(1 for s in self.sources if group in groups_of(s))
+        if not messagebox.askyesno(
+                "删除分组", f"删除分组「{group}」？其中 {n} 个书源"
+                "将变为未分组（书源本身不删）。"):
+            return
+        for s in self.sources:
+            parts = [p for p in groups_of(s) if p != group]
+            s["bookSourceGroup"] = ",".join(
+                p for p in parts if p != "未分组")
+        if group in self.group_order:
+            self.group_order.remove(group)
+        self.after_change(f"分组「{group}」已删除")
+
+    def group_reorder(self, order):
+        target = self.app.lib_group_order if self.kind == "lib" \
+            else self.app.imp_group_order
+        target[:] = list(order)
+        if self.kind == "lib":
+            self.app.save_library()
+        self.refresh()
+
+    # ---------- 查重 ----------
+    def show_dups(self):
+        dups = dup_map(self.sources)
+        if not dups:
+            messagebox.showinfo("查重", "没有重复书源"
+                                "（按书源URL判定）。")
+            self.stat_filter = None
+            self.refresh()
+            return
+        groups = {}
+        for i, k in dups.items():
+            groups.setdefault(k, []).append(i)
+        lines = []
+        for k, idxs in groups.items():
+            names = "、".join(self.sources[i].get("bookSourceName") or "?"
+                              for i in idxs)
+            lines.append(f"{k}\n  {names}")
+        self.stat_filter = "dup"
+        self.refresh()
+        if messagebox.askyesno(
+                "发现重复书源",
+                f"共 {len(groups)} 组重复、{len(dups)} 个书源"
+                "（列表已筛选显示）：\n\n" + "\n".join(lines[:15]) +
+                "\n\n删除重复项、每组只保留第一个？"):
+            keep = {idxs[0] for idxs in groups.values()}
+            for i in sorted(dups, reverse=True):
+                if i not in keep:
+                    del self.sources[i]
+            self.stat_filter = None
+            self.after_change("重复项已删除，每组保留第一个")
+
+    def check_lib_dup(self):
+        self.app.recompute_dups()
+        n = len(self.app.lib_dups)
+        self.stat_filter = "libdup" if n else None
+        self.refresh()
+        if n:
+            self.app.set_status(f"与书源库重复 {n} 个（已筛选显示）")
+        else:
+            messagebox.showinfo("与书源库查重",
+                                "导入列表与书源库没有重复。")
+
+    # ---------- 有效性检验 ----------
+    def start_test(self, selected_only=False):
+        idxs = self.selected_idxs() if selected_only else list(self.visible)
+        if not idxs:
+            self.app.set_status("没有可检验的书源")
+            return
+        self.app.start_test(self, idxs)
+
+    # ---------- 导入/导出/合并 ----------
+    def import_local(self):
+        path = filedialog.askopenfilename(
+            title="导入本地书源JSON",
+            filetypes=[("JSON文件", "*.json"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                items = parse_sources_text(f.read())
+        except Exception as e:
+            messagebox.showerror("导入失败", str(e))
+            return
+        self.sources.extend(items)
+        self.after_change(f"已导入 {len(items)} 个书源"
+                          f"（列表共 {len(self.sources)} 个）")
+
+    def import_online(self):
+        url = self.url_entry.get().strip()
+        if "src=" in url:      # legado://import/...?src= 拆包
+            url = unquote(url.split("src=", 1)[1].split("&")[0])
+        if not url.startswith("http"):
+            self.app.set_status("请输入在线书源地址")
+            return
+        self.app.set_status(f"正在下载 {url} …")
+
+        def work():
+            try:
+                status, text, _ = fetch(url, timeout=30)
+                items = parse_sources_text(text)
+                self.app.result_q.put(("import", self, items, None))
+            except Exception as e:
+                self.app.result_q.put(("import", self, None, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def export_json(self, selected_only=False):
+        idxs = self.selected_idxs() if selected_only else \
+            list(range(len(self.sources)))
+        if not idxs:
+            self.app.set_status("没有可导出的书源")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出书源JSON", defaultextension=".json",
+            initialfile="bookSource.json",
+            filetypes=[("JSON文件", "*.json")])
+        if not path:
+            return
+        data = []
+        for n, i in enumerate(idxs):
+            s = copy.deepcopy(self.sources[i])
+            s["customOrder"] = n
+            data.append(s)
+        save_json_file(path, data)
+        self.app.set_status(f"已导出 {len(data)} 个书源到 {path}")
+
+    def merge_selected(self):
+        sel = self.selected_idxs()
+        if not sel:
+            self.app.set_status("先选中要合并的书源")
+            return
+        self._merge(sel)
+
+    def merge_all(self):
+        self.app.recompute_dups()
+        idxs = [i for i in range(len(self.sources))
+                if i not in self.app.lib_dups]
+        if not idxs:
+            self.app.set_status("没有非重复书源可合并")
+            return
+        self._merge(idxs, skip_dup=True)
+
+    def _merge(self, idxs, skip_dup=False):
+        lib_by_url = {norm_url(s.get("bookSourceUrl")): i
+                      for i, s in enumerate(self.app.lib_sources)}
+        dup_sel = [i for i in idxs
+                   if norm_url(self.sources[i].get("bookSourceUrl"))
+                   in lib_by_url]
+        overwrite = False
+        if dup_sel and not skip_dup:
+            ans = messagebox.askyesnocancel(
+                "与书源库重复",
+                f"选中 {len(idxs)} 个中有 {len(dup_sel)} 个与书源库"
+                "重复。\n\n是 = 覆盖更新库中同URL书源\n"
+                "否 = 跳过重复，只合并新的\n取消 = 不合并")
+            if ans is None:
+                return
+            overwrite = ans
+        added = updated = skipped = 0
+        for i in idxs:
+            s = copy.deepcopy(self.sources[i])
+            k = norm_url(s.get("bookSourceUrl"))
+            if k in lib_by_url:
+                if overwrite:
+                    self.app.lib_sources[lib_by_url[k]] = s
+                    updated += 1
+                else:
+                    skipped += 1
+            else:
+                lib_by_url[k] = len(self.app.lib_sources)
+                self.app.lib_sources.append(s)
+                added += 1
+        self.app.save_library()
+        self.app.recompute_dups()
+        self.app.lib_panel.refresh()
+        self.refresh()
+        self.app.set_status(
+            f"合并完成：新增 {added}，覆盖 {updated}，跳过 {skipped}；"
+            f"书源库共 {len(self.app.lib_sources)} 个")
+
+
+# ---------------- 编辑对话框字段配置 ----------------
+# (页签, [(标签, 路径, 类型)]) 类型: entry/text/check/type/group
+EDIT_FIELDS = [
+    ("基础", [
+        ("书源名称", "bookSourceName", "entry"),
+        ("书源URL", "bookSourceUrl", "entry"),
+        ("书源分组", "bookSourceGroup", "group"),
+        ("书源类型", "bookSourceType", "type"),
+        ("书源注释", "bookSourceComment", "text"),
+        ("请求头 header", "header", "text"),
+        ("登录地址 loginUrl", "loginUrl", "entry"),
+        ("登录界面 loginUi", "loginUi", "text"),
+        ("登录检测 loginCheckJs", "loginCheckJs", "text"),
+        ("JS库 jsLib", "jsLib", "text"),
+        ("变量注释", "variableComment", "entry"),
+        ("并发率 concurrentRate", "concurrentRate", "entry"),
+        ("启用", "enabled", "check"),
+        ("启用发现", "enabledExplore", "check"),
+        ("启用CookieJar", "enabledCookieJar", "check"),
+        ("自定义按钮", "customButton", "check"),
+        ("事件监听", "eventListener", "check"),
+    ]),
+    ("搜索", [
+        ("搜索地址 searchUrl", "searchUrl", "text"),
+        ("书籍列表 bookList", "ruleSearch.bookList", "entry"),
+        ("书名 name", "ruleSearch.name", "entry"),
+        ("作者 author", "ruleSearch.author", "entry"),
+        ("简介 intro", "ruleSearch.intro", "entry"),
+        ("分类 kind", "ruleSearch.kind", "entry"),
+        ("最新章节 lastChapter", "ruleSearch.lastChapter", "entry"),
+        ("封面 coverUrl", "ruleSearch.coverUrl", "entry"),
+        ("详情地址 bookUrl", "ruleSearch.bookUrl", "entry"),
+        ("字数 wordCount", "ruleSearch.wordCount", "entry"),
+        ("校验关键字", "ruleSearch.checkKeyWord", "entry"),
+    ]),
+    ("发现", [
+        ("发现地址 exploreUrl", "exploreUrl", "text"),
+        ("书籍列表 bookList", "ruleExplore.bookList", "entry"),
+        ("书名 name", "ruleExplore.name", "entry"),
+        ("作者 author", "ruleExplore.author", "entry"),
+        ("简介 intro", "ruleExplore.intro", "entry"),
+        ("分类 kind", "ruleExplore.kind", "entry"),
+        ("最新章节 lastChapter", "ruleExplore.lastChapter", "entry"),
+        ("封面 coverUrl", "ruleExplore.coverUrl", "entry"),
+        ("详情地址 bookUrl", "ruleExplore.bookUrl", "entry"),
+        ("字数 wordCount", "ruleExplore.wordCount", "entry"),
+        ("发现筛选 exploreScreen", "exploreScreen", "text"),
+    ]),
+    ("详情", [
+        ("书名 name", "ruleBookInfo.name", "entry"),
+        ("作者 author", "ruleBookInfo.author", "entry"),
+        ("简介 intro", "ruleBookInfo.intro", "entry"),
+        ("分类 kind", "ruleBookInfo.kind", "entry"),
+        ("最新章节 lastChapter", "ruleBookInfo.lastChapter", "entry"),
+        ("封面 coverUrl", "ruleBookInfo.coverUrl", "entry"),
+        ("目录地址 tocUrl", "ruleBookInfo.tocUrl", "entry"),
+        ("字数 wordCount", "ruleBookInfo.wordCount", "entry"),
+        ("初始化 init", "ruleBookInfo.init", "text"),
+        ("下载地址 downloadUrls", "ruleBookInfo.downloadUrls", "entry"),
+        ("可改名 canReName", "ruleBookInfo.canReName", "entry"),
+    ]),
+    ("目录", [
+        ("章节列表 chapterList", "ruleToc.chapterList", "entry"),
+        ("章节名 chapterName", "ruleToc.chapterName", "entry"),
+        ("章节地址 chapterUrl", "ruleToc.chapterUrl", "entry"),
+        ("下一页目录 nextTocUrl", "ruleToc.nextTocUrl", "entry"),
+        ("更新时间 updateTime", "ruleToc.updateTime", "entry"),
+        ("VIP isVip", "ruleToc.isVip", "entry"),
+        ("卷名 isVolume", "ruleToc.isVolume", "entry"),
+        ("付费 isPay", "ruleToc.isPay", "entry"),
+        ("预更新 preUpdateJs", "ruleToc.preUpdateJs", "text"),
+        ("格式化 formatJs", "ruleToc.formatJs", "text"),
+    ]),
+    ("正文", [
+        ("正文 content", "ruleContent.content", "entry"),
+        ("下一页 nextContentUrl", "ruleContent.nextContentUrl", "entry"),
+        ("替换净化 replaceRegex", "ruleContent.replaceRegex", "text"),
+        ("图片样式 imageStyle", "ruleContent.imageStyle", "entry"),
+        ("标题 title", "ruleContent.title", "entry"),
+        ("副正文 subContent", "ruleContent.subContent", "entry"),
+        ("回调 callBackJs", "ruleContent.callBackJs", "text"),
+        ("购买 payAction", "ruleContent.payAction", "text"),
+        ("WebJs webJs", "ruleContent.webJs", "text"),
+        ("资源嗅探 sourceRegex", "ruleContent.sourceRegex", "entry"),
+        ("图片解密 imageDecode", "ruleContent.imageDecode", "entry"),
+    ]),
+    ("其他", [
+        ("详情URL正则 bookUrlPattern", "bookUrlPattern", "entry"),
+        ("封面解密 coverDecodeJs", "coverDecodeJs", "text"),
+        ("主页模块 homepageModules(JSON)", "homepageModules", "text"),
+        ("段评规则 ruleReview(JSON)", "ruleReview", "text"),
+    ]),
+]
+
+
+def get_path(d, path):
+    cur = d
+    for p in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(p)
+    return cur
+
+
+def set_path(d, path, value):
+    parts = path.split(".")
+    cur = d
+    for p in parts[:-1]:
+        if not isinstance(cur.get(p), dict):
+            cur[p] = {}
+        cur = cur[p]
+    if value in ("", None):
+        cur.pop(parts[-1], None)
+    else:
+        cur[parts[-1]] = value
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("1400x880")
+        root.minsize(1120, 660)
+        root.configure(bg=BG)
+        apply_dark_titlebar(root)
+        self.settings = load_settings()
+        lib = load_json_file(LIB_PATH, {})
+        if isinstance(lib, list):
+            lib = {"sources": lib, "group_order": []}
+        self.lib_sources = lib.get("sources", [])
+        self.lib_group_order = lib.get("group_order", [])
+        self.imp_sources = []
+        self.imp_group_order = []
+        self.status = load_json_file(STATUS_PATH, {})
+        if not isinstance(self.status, dict):
+            self.status = {}
+        self.lib_dups = set()
+        self._dups_cache = {}
+        self.testing = False
+        self.stop_event = threading.Event()
+        self.result_q = queue.Queue()
+        self.workers_var = tk.IntVar(value=16)
+        self.timeout_var = tk.IntVar(value=15)
+        self.generated = None
+        self.current_tab = "lib"
+        self._build_style()
+        self._build_ui()
+        self.recompute_dups()
+        self.lib_panel.refresh()
+        self.imp_panel.refresh()
+        root.after(120, self._poll_results)
+        if not self.lib_sources:
+            self.set_status("书源库为空：到「书源导入」导入书源后合并，"
+                            "或到「书源制作」按网址生成")
+        else:
+            self.set_status(f"书源库已载入 {len(self.lib_sources)} 个书源")
+
+    # ---------- 样式/控件（同 IPTV管理） ----------
+    def _build_style(self):
+        s = ttk.Style()
+        try:
+            s.theme_use("clam")
+        except Exception:
+            pass
+        s.configure("Dark.Treeview", background=BG_CARD,
+                    fieldbackground=BG_CARD, foreground=TEXT,
+                    rowheight=34, font=(FONT, 10), borderwidth=0,
+                    relief="flat", bordercolor=BG_CARD,
+                    lightcolor=BG_CARD, darkcolor=BG_CARD)
+        s.map("Dark.Treeview", bordercolor=[("focus", BG_CARD)])
+        s.configure("Dark.Treeview.Heading", background=BG_HEAD,
+                    foreground=MUTED, font=(FONT, 10, "bold"),
+                    relief="flat", borderwidth=0)
+        s.map("Dark.Treeview", background=[("selected", SEL_BG)],
+              foreground=[("selected", TEXT)])
+        s.configure("Dark.Treeview.Heading", bordercolor=BG_HEAD,
+                    lightcolor=BG_HEAD, darkcolor=BG_HEAD)
+        s.map("Dark.Treeview.Heading",
+              background=[("active", SEL_BG)],
+              foreground=[("active", TEXT)],
+              bordercolor=[("active", BORDER_HOVER)],
+              lightcolor=[("active", SEL_BG)],
+              darkcolor=[("active", SEL_BG)])
+        s.configure("Dark.Horizontal.TProgressbar", background=ACCENT,
+                    troughcolor=BG_PANEL, borderwidth=0, thickness=6,
+                    bordercolor=BG_PANEL, lightcolor=ACCENT,
+                    darkcolor=ACCENT)
+        for style in ("Dark.TCombobox", "Dark.TSpinbox"):
+            s.configure(style, fieldbackground=BG_INPUT,
+                        background=BG_CHIP, foreground=TEXT,
+                        font=(FONT, 10), arrowcolor=MUTED, relief="flat",
+                        borderwidth=1, bordercolor=BORDER,
+                        lightcolor=BG_INPUT, darkcolor=BG_INPUT,
+                        selectbackground=BG_INPUT, selectforeground=TEXT,
+                        insertcolor=TEXT)
+            s.map(style, fieldbackground=[("readonly", BG_INPUT)],
+                  foreground=[("readonly", TEXT)],
+                  bordercolor=[("focus", ACCENT)])
+        self.root.option_add("*TCombobox*Listbox.background", BG_CARD)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", SEL_BG)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.borderWidth", 0)
+
+    def btn(self, parent, text, command, primary=False):
+        return RoundedButton(parent, text, command, primary=primary)
+
+    def entry(self, parent, width=30):
+        return RoundedEntry(parent, width=width)
+
+    def label(self, parent, text, bold=False, muted=False, size=10):
+        return tk.Label(parent, text=text, bg=parent["bg"],
+                        fg=MUTED if muted else TEXT,
+                        font=(FONT, size, "bold" if bold else "normal"))
+
+    def panel(self, parent):
+        p = RoundedPanel(parent)
+        p.pack(fill="x", padx=14, pady=5)
+        return p.inner
+
+    def rounded_box(self, parent, expand=False):
+        p = RoundedPanel(parent, expand_inner=expand)
+        if expand:
+            p.pack(fill="both", expand=True, padx=14, pady=6)
+        else:
+            p.pack(fill="x", padx=14, pady=8)
+        return p.inner
+
+    def tree(self, parent, cols, widths, settings_key=None):
+        wrap = RoundedPanel(parent, padx=8, pady=8, expand_inner=True)
+        inner = wrap.inner
+        tv = ttk.Treeview(inner, columns=[c[0] for c in cols],
+                          show="tree headings", style="Dark.Treeview")
+        saved = {}
+        if settings_key:
+            saved = (self.settings.get("tree_widths") or {}).get(
+                settings_key) or {}
+
+        def col_w(key, default):
+            try:
+                return max(30, int(saved.get(key, default)))
+            except Exception:
+                return default
+        tv.column("#0", width=col_w("#0", 44), anchor="center",
+                  stretch=False)
+        tv.heading("#0", text="序号")
+        for key, title in cols:
+            tv.heading(key, text=title)
+            tv.column(key, width=col_w(key, widths[key]), stretch=False,
+                      anchor="center" if key in
+                      ("status", "type", "resp") else "w")
+        vsb = RoundedScrollbar(inner, orient="vertical",
+                               command=tv.yview, bg=BG_PANEL)
+        hsb = RoundedScrollbar(inner, orient="horizontal",
+                               command=tv.xview, bg=BG_PANEL)
+        tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        hsb.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        inner.rowconfigure(0, weight=1)
+        inner.columnconfigure(0, weight=1)
+        if settings_key:
+            def _save_widths(e=None, tv=tv, cols=cols, key=settings_key):
+                try:
+                    if e is not None and tv.identify_region(
+                            e.x, e.y) != "separator":
+                        return
+                except Exception:
+                    pass
+                tv.after_idle(lambda: self._persist_tree_widths(
+                    key, tv, cols))
+            tv.bind("<ButtonRelease-1>", _save_widths, add="+")
+        return wrap, tv
+
+    def _persist_tree_widths(self, key, tv, cols):
+        try:
+            widths = {"#0": tv.column("#0", "width")}
+            for k, _t in cols:
+                widths[k] = tv.column(k, "width")
+        except Exception:
+            return
+        self.settings.setdefault("tree_widths", {})[key] = widths
+        save_settings(self.settings)
+
+    def logo_image(self, logo, name="", w=132, h=66):
+        return None     # 书源卡片图标区显示首字（同台标墙布局）
+
+    def set_status(self, msg):
+        self.status_lbl.configure(text=msg)
+
+    # ---------- 主界面 ----------
+    def _build_ui(self):
+        header = tk.Frame(self.root, bg=BG_HEAD)
+        header.pack(fill="x")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x")
+        top = tk.Frame(header, bg=BG_HEAD)
+        top.pack(fill="x", padx=16, pady=(10, 4))
+        tk.Label(top, text=APP_NAME, bg=BG_HEAD, fg=TEXT,
+                 font=(FONT, 16, "bold")).pack(side="left")
+        tk.Label(top, text="书源库 · 书源制作 · 书源导入", bg=BG_HEAD,
+                 fg=MUTED, font=(FONT, 9)).pack(side="left", padx=10,
+                                                pady=(6, 0))
+        tk.Label(top, text=f"库文件 {LIB_PATH}", bg=BG_HEAD, fg=MUTED,
+                 font=(FONT, 9)).pack(side="right", pady=(6, 0))
+        cards = tk.Frame(header, bg=BG_HEAD)
+        cards.pack(fill="x", padx=16, pady=(4, 12))
+        self.stat_row = tk.Frame(cards, bg=BG_HEAD)
+        self.stat_row.pack(side="left")
+        self.stat_cards = {}
+
+        tabbar = tk.Frame(self.root, bg=BG)
+        tabbar.pack(fill="x", padx=14, pady=(10, 2))
+        self.tab_btns = {}
+        for key, title in (("lib", "书源库"), ("make", "书源制作"),
+                           ("imp", "书源导入")):
+            b = RoundedButton(tabbar, title,
+                              lambda k=key: self._switch_tab(k),
+                              font_size=11, padx=24, height=38, radius=11)
+            b.pack(side="left", padx=(0, 8))
+            self.tab_btns[key] = b
+        statusbar = tk.Frame(self.root, bg=BG_HEAD)
+        statusbar.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="bottom",
+                                                      fill="x")
+        self.status_lbl = tk.Label(statusbar, text="", bg=BG_HEAD,
+                                   fg=MUTED, font=(FONT, 9))
+        self.status_lbl.pack(side="left", padx=14, pady=6)
+        tk.Label(statusbar,
+                 text="有效性检验=真实搜索+规则取数；JS源标记需JS判定",
+                 bg=BG_HEAD, fg=MUTED, font=(FONT, 9)).pack(
+                     side="right", padx=14, pady=6)
+        container = tk.Frame(self.root, bg=BG)
+        container.pack(fill="both", expand=True)
+        self.lib_panel = SourcePanel(container, self, "lib")
+        self.imp_panel = SourcePanel(container, self, "imp")
+        self.tab_make = tk.Frame(container, bg=BG)
+        self._build_make_tab()
+        self._switch_tab("lib")
+
+    def _switch_tab(self, key):
+        self.current_tab = key
+        for w in (self.lib_panel, self.imp_panel, self.tab_make):
+            w.pack_forget()
+        {"lib": self.lib_panel, "imp": self.imp_panel,
+         "make": self.tab_make}[key].pack(fill="both", expand=True)
+        for k, b in self.tab_btns.items():
+            b.set_primary(k == key)
+        self._build_stat_cards()
+        self.update_stats()
+
+    def _build_stat_cards(self):
+        for c in self.stat_cards.values():
+            c.destroy()
+        self.stat_cards = {}
+        if self.current_tab == "make":
+            specs = (("lib_total", "书源库总数", TEXT, None),)
+        elif self.current_tab == "imp":
+            specs = (("total", "导入总数", TEXT, None),
+                     ("ok", "有效", OK_FG, "ok"),
+                     ("fail", "失效", FAIL_FG, "fail"),
+                     ("unknown", "需JS判定", WARN_FG, "unknown"),
+                     ("dup", "重复", WARN_FG, "dup"),
+                     ("libdup", "与库重复", WARN_FG, "libdup"))
+        else:
+            specs = (("total", "书源总数", TEXT, None),
+                     ("ok", "有效", OK_FG, "ok"),
+                     ("fail", "失效", FAIL_FG, "fail"),
+                     ("unknown", "需JS判定", WARN_FG, "unknown"),
+                     ("dup", "重复", WARN_FG, "dup"))
+        for key, title, fg, filt in specs:
+            cmd = (lambda f=filt: self._stat_click(f)) if filt else None
+            card = StatCard(self.stat_row, title, fg, command=cmd)
+            card.pack(side="left", padx=(0, 10))
+            self.stat_cards[key] = card
+
+    def _stat_click(self, filt):
+        panel = self.lib_panel if self.current_tab == "lib" \
+            else self.imp_panel
+        panel.stat_filter = None if panel.stat_filter == filt else filt
+        panel.refresh()
+
+    def update_stats(self):
+        if not hasattr(self, "stat_cards"):
+            return
+        if self.current_tab == "make":
+            if "lib_total" in self.stat_cards:
+                self.stat_cards["lib_total"].config(
+                    text=str(len(self.lib_sources)))
+            return
+        panel = self.lib_panel if self.current_tab == "lib" \
+            else self.imp_panel
+        counts = {"total": len(panel.sources), "ok": 0, "fail": 0,
+                  "unknown": 0, "dup": 0, "libdup": 0}
+        for i in range(len(panel.sources)):
+            st = panel.status_of(i)
+            if st in counts:
+                counts[st] += 1
+        for key, card in self.stat_cards.items():
+            card.config(text=str(counts.get(key, 0)))
+            card.set_active(panel.stat_filter == key)
+
+    # ---------- 数据 ----------
+    def save_library(self):
+        for n, s in enumerate(self.lib_sources):
+            s["customOrder"] = n
+        save_json_file(LIB_PATH, {"group_order": self.lib_group_order,
+                                  "sources": self.lib_sources})
+
+    def recompute_dups(self):
+        self._dups_cache = {"lib": dup_map(self.lib_sources),
+                            "imp": dup_map(self.imp_sources)}
+        lib_urls = {norm_url(s.get("bookSourceUrl"))
+                    for s in self.lib_sources}
+        self.lib_dups = {i for i, s in enumerate(self.imp_sources)
+                         if norm_url(s.get("bookSourceUrl")) in lib_urls}
+
+    def dups_of(self, kind):
+        return self._dups_cache.get(kind, {})
+
+    def ask_text(self, title, label, initial=""):
+        dlg = tk.Toplevel(self.root)
+        apply_dark_titlebar(dlg)
+        dlg.title(title)
+        dlg.geometry("420x190")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        inner = self.rounded_box(dlg)
+        self.label(inner, label, bold=True).pack(anchor="w", pady=(4, 6))
+        ent = self.entry(inner, width=40)
+        ent.insert(0, initial)
+        ent.pack(fill="x")
+        ent.focus_set()
+        result = []
+        bot = tk.Frame(dlg, bg=BG)
+        bot.pack(fill="x", padx=14, pady=10)
+
+        def ok():
+            result.append(ent.get().strip())
+            dlg.destroy()
+        RoundedButton(bot, "确定", ok, primary=True).pack(side="right",
+                                                          padx=4)
+        RoundedButton(bot, "取消", dlg.destroy).pack(side="right",
+                                                     padx=4)
+        ent.bind("<Return>", lambda e: ok())
+        self.root.wait_window(dlg)
+        return result[0] if result else ""
+
+    # ---------- 有效性检验 ----------
+    def start_test(self, panel, idxs):
+        if self.testing:
+            self.set_status("检验进行中，先停止再重新开始")
+            return
+        self.testing = True
+        self.stop_event.clear()
+        panel.progress.configure(maximum=len(idxs), value=0)
+        self._test_panel = panel
+        self._test_total = len(idxs)
+        self._test_done = 0
+        for i in idxs:
+            self.status[src_key(panel.sources[i])] = \
+                {"status": "testing", "info": "", "ms": ""}
+        panel.refresh()
+        workers = max(1, self.workers_var.get())
+        timeout = max(3, self.timeout_var.get())
+
+        def work():
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {}
+                for i in idxs:
+                    if self.stop_event.is_set():
+                        break
+                    src = copy.deepcopy(panel.sources[i])
+                    futs[ex.submit(test_source, src, timeout)] = i
+                for fut in as_completed(futs):
+                    if self.stop_event.is_set():
+                        break
+                    i = futs[fut]
+                    try:
+                        st, info, ms = fut.result()
+                    except Exception as e:
+                        st, info, ms = "fail", str(e), 0
+                    self.result_q.put(("test", panel, i, st, info, ms))
+            self.result_q.put(("test_done", panel))
+        threading.Thread(target=work, daemon=True).start()
+        self.set_status(f"正在检验 {len(idxs)} 个书源…")
+
+    def stop_test(self):
+        self.stop_event.set()
+        self.set_status("已请求停止检验")
+
+    def _poll_results(self):
+        try:
+            while True:
+                msg = self.result_q.get_nowait()
+                kind = msg[0]
+                if kind == "test":
+                    _, panel, i, st, info, ms = msg
+                    if i < len(panel.sources):
+                        self.status[src_key(panel.sources[i])] = \
+                            {"status": st, "info": info, "ms": ms}
+                    self._test_done += 1
+                    panel.progress.configure(value=self._test_done)
+                    badge, fg = panel.badge_of(i) \
+                        if i < len(panel.sources) else ("", MUTED)
+                    panel.wall.update_badge(i, badge, fg)
+                    if panel.tree.exists(str(i)):
+                        vals = list(panel.tree.item(str(i), "values"))
+                        if len(vals) >= 7:
+                            vals[3] = STATUS_TEXT.get(st, st)
+                            vals[4] = ms
+                            vals[5] = info
+                            panel.tree.item(str(i), values=vals,
+                                            tags=(st,))
+                    self.update_stats()
+                elif kind == "test_done":
+                    self.testing = False
+                    save_json_file(STATUS_PATH, self.status)
+                    msg_panel = msg[1]
+                    msg_panel.refresh()
+                    self.set_status(
+                        f"检验完成 {self._test_done}/{self._test_total}")
+                elif kind == "import":
+                    _, panel, items, err = msg
+                    if err:
+                        messagebox.showerror("在线导入失败", err)
+                    else:
+                        panel.sources.extend(items)
+                        panel.after_change(
+                            f"已导入 {len(items)} 个书源"
+                            f"（列表共 {len(panel.sources)} 个）")
+                elif kind == "make_log":
+                    self.make_log.insert("end", msg[1] + "\n")
+                    self.make_log.see("end")
+                elif kind == "make_done":
+                    _, source, report, err = msg
+                    self.make_btn.set_primary(True)
+                    if err:
+                        self.make_log.insert("end", f"生成失败：{err}\n")
+                        self.set_status(f"生成失败：{err}")
+                    else:
+                        self.generated = source
+                        self.make_json.delete("1.0", "end")
+                        self.make_json.insert(
+                            "1.0", json.dumps([source],
+                                              ensure_ascii=False,
+                                              indent=2))
+                        for line in report:
+                            self.make_log.insert("end", line + "\n")
+                        self.make_log.insert(
+                            "end", "生成完成，可保存到书源库或导出JSON\n")
+                        self.set_status(
+                            f"已生成书源「{source['bookSourceName']}」")
+                    self.make_log.see("end")
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll_results)
+
+    # ---------- 书源制作页签 ----------
+    def _build_make_tab(self):
+        bar = self.panel(self.tab_make)
+        self.label(bar, "网站网址", bold=True).pack(side="left")
+        self.make_url = self.entry(bar, width=44)
+        self.make_url.pack(side="left", padx=6)
+        self.make_url.insert(0, "https://")
+        self.label(bar, "搜索关键词", bold=True).pack(side="left",
+                                                      padx=(10, 4))
+        self.make_kw = self.entry(bar, width=14)
+        self.make_kw.pack(side="left", padx=4)
+        self.make_kw.insert(0, "我的")
+        self.label(bar, "分组", bold=True).pack(side="left", padx=(10, 4))
+        self.make_group = self.entry(bar, width=14)
+        self.make_group.pack(side="left", padx=4)
+        self.make_group.insert(0, "自制书源")
+        self.make_btn = self.btn(bar, "开始生成", self.start_make, True)
+        self.make_btn.pack(side="left", padx=8)
+        self.btn(bar, "保存到书源库", self.save_generated).pack(
+            side="left", padx=4)
+        self.btn(bar, "导出JSON", self.export_generated).pack(
+            side="left", padx=4)
+        hint = self.panel(self.tab_make)
+        self.label(hint, "输入小说站首页网址，自动分析搜索表单→搜索结果"
+                   "→详情→目录→正文，生成阅读3.0书源并自验证每一步。"
+                   "适用于有搜索表单的传统HTML站点；JS渲染/验证码/"
+                   "登录站需生成后到书源库手动补规则。",
+                   muted=True, size=9).pack(anchor="w")
+        body = tk.Frame(self.tab_make, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=6)
+        left = RoundedPanel(body, expand_inner=True)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self.label(left.inner, "生成日志", bold=True).pack(anchor="w")
+        self.make_log = tk.Text(left.inner, bg=BG_INPUT, fg=TEXT,
+                                font=(FONT, 10), relief="flat",
+                                insertbackground=TEXT, wrap="word",
+                                height=20)
+        self.make_log.pack(fill="both", expand=True, pady=6)
+        right = RoundedPanel(body, expand_inner=True)
+        right.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.label(right.inner, "生成的书源JSON（可直接修改后保存）",
+                   bold=True).pack(anchor="w")
+        self.make_json = tk.Text(right.inner, bg=BG_INPUT, fg=TEXT,
+                                 font=("Consolas", 10), relief="flat",
+                                 insertbackground=TEXT, wrap="none",
+                                 height=20)
+        self.make_json.pack(fill="both", expand=True, pady=6)
+
+    def start_make(self):
+        url = self.make_url.get().strip()
+        kw = self.make_kw.get().strip() or "我的"
+        if not url or url == "https://":
+            self.set_status("先输入网站网址")
+            return
+        self.make_log.delete("1.0", "end")
+        self.set_status(f"正在分析 {url} …")
+
+        def log(s):
+            self.result_q.put(("make_log", s))
+
+        def work():
+            try:
+                source, report = generate_source(url, kw, log=log)
+                group = self.make_group.get().strip()
+                if group:
+                    source["bookSourceGroup"] = group
+                self.result_q.put(("make_done", source, report, None))
+            except Exception as e:
+                self.result_q.put(("make_done", None, None, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _generated_from_text(self):
+        text = self.make_json.get("1.0", "end").strip()
+        if not text:
+            return None
+        items = parse_sources_text(text)
+        return items[0] if items else None
+
+    def save_generated(self):
+        try:
+            source = self._generated_from_text()
+        except Exception as e:
+            messagebox.showerror("JSON有误", str(e))
+            return
+        if not source:
+            self.set_status("先生成书源")
+            return
+        lib_urls = {norm_url(s.get("bookSourceUrl")): i
+                    for i, s in enumerate(self.lib_sources)}
+        k = norm_url(source.get("bookSourceUrl"))
+        if k in lib_urls:
+            if not messagebox.askyesno(
+                    "书源库已有同URL书源",
+                    "覆盖更新库中同URL书源？"):
+                return
+            self.lib_sources[lib_urls[k]] = source
+            msg = "已覆盖更新书源库中的同URL书源"
+        else:
+            self.lib_sources.append(source)
+            msg = f"已保存到书源库（共 {len(self.lib_sources)} 个）"
+        self.save_library()
+        self.recompute_dups()
+        self.lib_panel.refresh()
+        self.update_stats()
+        self.set_status(msg)
+
+    def export_generated(self):
+        try:
+            source = self._generated_from_text()
+        except Exception as e:
+            messagebox.showerror("JSON有误", str(e))
+            return
+        if not source:
+            self.set_status("先生成书源")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出书源JSON", defaultextension=".json",
+            initialfile=f"{source.get('bookSourceName', 'bookSource')}"
+                        ".json",
+            filetypes=[("JSON文件", "*.json")])
+        if path:
+            save_json_file(path, [source])
+            self.set_status(f"已导出到 {path}")
+
+    # ---------- 单条编辑 ----------
+    def edit_source(self, panel, idx):
+        is_new = idx is None
+        working = copy.deepcopy(panel.sources[idx]) if not is_new else {
+            "bookSourceName": "", "bookSourceUrl": "",
+            "bookSourceGroup": "", "bookSourceType": 0,
+            "enabled": True, "enabledExplore": True,
+            "enabledCookieJar": True, "searchUrl": "",
+            "ruleSearch": {}, "ruleExplore": {}, "ruleBookInfo": {},
+            "ruleToc": {}, "ruleContent": {}}
+        dlg = tk.Toplevel(self.root)
+        apply_dark_titlebar(dlg)
+        dlg.title(("新增书源" if is_new else
+                   f"编辑书源 - {working.get('bookSourceName', '')}"))
+        dlg.geometry("980x760")
+        dlg.minsize(820, 600)
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        # 页签按钮
+        tabbar = tk.Frame(dlg, bg=BG)
+        tabbar.pack(fill="x", padx=14, pady=(10, 2))
+        frames, tab_btns, widgets = {}, {}, {}
+        container = tk.Frame(dlg, bg=BG)
+        container.pack(fill="both", expand=True)
+        group_values = panel.ordered_groups()
+
+        def show_tab(name):
+            for f in frames.values():
+                f.pack_forget()
+            frames[name].pack(fill="both", expand=True)
+            for k, b in tab_btns.items():
+                b.set_primary(k == name)
+        for tab_name, fields in EDIT_FIELDS + [("JSON", [])]:
+            b = RoundedButton(tabbar, tab_name,
+                              lambda n=tab_name: show_tab(n),
+                              font_size=10, padx=18, height=34, radius=10)
+            b.pack(side="left", padx=(0, 6))
+            tab_btns[tab_name] = b
+            frame = tk.Frame(container, bg=BG)
+            frames[tab_name] = frame
+            if tab_name == "JSON":
+                inner = self.rounded_box(frame, expand=True)
+                self.label(inner, "完整书源JSON（未知字段原样保留；"
+                           "改完点「应用JSON」再保存）",
+                           muted=True, size=9).pack(anchor="w")
+                txt = tk.Text(inner, bg=BG_INPUT, fg=TEXT,
+                              font=("Consolas", 10), relief="flat",
+                              insertbackground=TEXT, wrap="none")
+                txt.pack(fill="both", expand=True, pady=6)
+                txt.insert("1.0", json.dumps(working, ensure_ascii=False,
+                                             indent=2))
+                widgets["__json__"] = txt
+                continue
+            # 可滚动表单
+            canvas = tk.Canvas(frame, bg=BG, highlightthickness=0, bd=0)
+            vsb = RoundedScrollbar(frame, orient="vertical",
+                                   command=canvas.yview, bg=BG)
+            canvas.configure(yscrollcommand=vsb.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            vsb.pack(side="right", fill="y")
+            inner = tk.Frame(canvas, bg=BG)
+            win = canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e, c=canvas: c.configure(
+                scrollregion=c.bbox("all")))
+            canvas.bind("<Configure>",
+                        lambda e, c=canvas, w=win:
+                        c.itemconfigure(w, width=e.width))
+            canvas.bind("<MouseWheel>",
+                        lambda e, c=canvas: c.yview_scroll(
+                            int(-e.delta / 40) or -1, "units"))
+            box = RoundedPanel(inner, expand_inner=True)
+            box.pack(fill="x", padx=14, pady=8)
+            form = box.inner
+            form.columnconfigure(1, weight=1)
+            row = 0
+            for label, path, kind in fields:
+                self.label(form, label, bold=True, size=9).grid(
+                    row=row, column=0, sticky="w", padx=(2, 10), pady=4)
+                val = get_path(working, path)
+                if kind == "text":
+                    w = tk.Text(form, bg=BG_INPUT, fg=TEXT,
+                                font=(FONT, 10), relief="flat",
+                                insertbackground=TEXT, wrap="word",
+                                height=4)
+                    if isinstance(val, (dict, list)):
+                        w.insert("1.0", json.dumps(val,
+                                                   ensure_ascii=False,
+                                                   indent=2))
+                    elif val:
+                        w.insert("1.0", str(val))
+                    w.grid(row=row, column=1, sticky="ew", pady=4)
+                elif kind == "check":
+                    var = tk.BooleanVar(value=bool(val))
+                    w = tk.Checkbutton(
+                        form, variable=var, bg=BG_PANEL, fg=TEXT,
+                        selectcolor=BG_INPUT, activebackground=BG_PANEL,
+                        activeforeground=TEXT, relief="flat")
+                    w._var = var
+                    w.grid(row=row, column=1, sticky="w", pady=4)
+                elif kind == "type":
+                    var = tk.StringVar(
+                        value=TYPE_TEXT.get(val if isinstance(val, int)
+                                            else 0, "文本"))
+                    w = ttk.Combobox(form, width=12, state="readonly",
+                                     textvariable=var,
+                                     values=list(TYPE_TEXT.values()),
+                                     style="Dark.TCombobox")
+                    w._var = var
+                    w.grid(row=row, column=1, sticky="w", pady=4)
+                elif kind == "group":
+                    var = tk.StringVar(value=val or "")
+                    w = ttk.Combobox(form, width=40, textvariable=var,
+                                     values=group_values,
+                                     style="Dark.TCombobox")
+                    w._var = var
+                    w.grid(row=row, column=1, sticky="ew", pady=4)
+                else:
+                    w = self.entry(form, width=72)
+                    if val not in (None, ""):
+                        w.insert(0, str(val))
+                    w.grid(row=row, column=1, sticky="ew", pady=4)
+                widgets[path] = (kind, w)
+                row += 1
+        show_tab("基础")
+        bot = tk.Frame(dlg, bg=BG)
+        bot.pack(fill="x", padx=14, pady=10)
+        self.label(bot, "保存只改表单字段，未知字段原样保留",
+                   muted=True, size=9).pack(side="left")
+
+        def apply_json():
+            nonlocal working
+            try:
+                data = json.loads(widgets["__json__"].get("1.0", "end"))
+                if isinstance(data, list):
+                    data = data[0]
+                if not isinstance(data, dict):
+                    raise ValueError("JSON必须是书源对象")
+                working = data
+                self.set_status("JSON已应用，保存后生效"
+                                "（表单页签仍显示旧值）")
+                messagebox.showinfo("已应用", "JSON已应用，点保存生效。")
+            except Exception as e:
+                messagebox.showerror("JSON有误", str(e))
+
+        def collect():
+            out = copy.deepcopy(working)
+            for tab_name, fields in EDIT_FIELDS:
+                for label, path, kind in fields:
+                    _k, w = widgets[path]
+                    if kind == "text":
+                        v = w.get("1.0", "end").strip()
+                        if path in ("homepageModules", "ruleReview") and v:
+                            try:
+                                set_path(out, path, json.loads(v))
+                                continue
+                            except Exception:
+                                pass
+                        set_path(out, path, v)
+                    elif kind == "check":
+                        set_path(out, path, bool(w._var.get()))
+                    elif kind == "type":
+                        rev = {v: k for k, v in TYPE_TEXT.items()}
+                        set_path(out, path, rev.get(w._var.get(), 0))
+                    elif kind == "group":
+                        set_path(out, path, w._var.get().strip())
+                    else:
+                        set_path(out, path, w.get().strip())
+            return out
+
+        def save():
+            # 若JSON页签被改过且与working不一致，优先用JSON
+            try:
+                json_data = json.loads(
+                    widgets["__json__"].get("1.0", "end"))
+                if isinstance(json_data, list):
+                    json_data = json_data[0]
+            except Exception:
+                json_data = None
+            if json_data is not None and json_data != working:
+                out = json_data
+            else:
+                out = collect()
+            if not out.get("bookSourceName") or \
+                    not out.get("bookSourceUrl"):
+                messagebox.showerror("缺少必填项",
+                                     "书源名称和书源URL不能为空")
+                return
+            if is_new:
+                panel.sources.append(out)
+            else:
+                panel.sources[idx] = out
+            dlg.destroy()
+            panel.after_change(
+                f"书源「{out.get('bookSourceName')}」已保存")
+
+        RoundedButton(bot, "应用JSON", apply_json).pack(side="right",
+                                                        padx=4)
+        RoundedButton(bot, "取消", dlg.destroy).pack(side="right",
+                                                     padx=4)
+        RoundedButton(bot, "保存", save, primary=True).pack(
+            side="right", padx=4)
+        dlg.grab_set()
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
