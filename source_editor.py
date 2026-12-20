@@ -3138,10 +3138,13 @@ class SourcePanel(tk.Frame):
             if self.group_value != "全部分组" and \
                     self.group_value not in groups_of(s):
                 continue
-            if kw and kw not in (s.get("bookSourceName") or "").lower() \
-                    and kw not in (s.get("bookSourceUrl") or "").lower() \
-                    and kw not in (s.get("bookSourceGroup") or "").lower():
-                continue
+            if kw:
+                # 空格分多个关键词，每个都要命中 名称/网址/分组/注释 之一
+                hay = " ".join(str(s.get(f) or "") for f in (
+                    "bookSourceName", "bookSourceUrl",
+                    "bookSourceGroup", "bookSourceComment")).lower()
+                if not all(t in hay for t in kw.split()):
+                    continue
             st = self.status_of(i)
             if self.stat_filter in FLAG_FIELDS:
                 if not flag_on(s, FLAG_FIELDS[self.stat_filter]):
