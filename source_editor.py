@@ -204,13 +204,36 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
             r = req_fn(method, url, data=body, headers=hdrs,
                        timeout=timeout, allow_redirects=True)
         except requests.exceptions.SSLError:
-            # 证书过期/自签的站点很多，Legado能开的这里也放行重试
+            # 证书过期/自签/老TLS站点很多：降安全级别+跳过验证重试
+            import ssl as _ssl
             import warnings
+            from requests.adapters import HTTPAdapter
+            ctx = _ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+            try:
+                ctx.set_ciphers("ALL:@SECLEVEL=0")
+            except Exception:
+                pass
+            ctx.options |= getattr(_ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+            ctx.minimum_version = _ssl.TLSVersion.TLSv1
+
+            class _LegacyAdapter(HTTPAdapter):
+                def init_poolmanager(self, *a, **kw):
+                    kw["ssl_context"] = ctx
+                    return super().init_poolmanager(*a, **kw)
+
+            legacy = requests.Session()
+            legacy.mount("https://", _LegacyAdapter())
+            if session is not None:
+                legacy.cookies.update(session.cookies)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                r = req_fn(method, url, data=body, headers=hdrs,
-                           timeout=timeout, allow_redirects=True,
-                           verify=False)
+                r = legacy.request(method, url, data=body,
+                                   headers=hdrs, timeout=timeout,
+                                   allow_redirects=True, verify=False)
+            if session is not None:
+                session.cookies.update(legacy.cookies)
         raw, status, final = r.content, r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
@@ -753,6 +776,8 @@ def _elements_json(html, css):
 
 _JS_PRELUDE = r"""
 var __vars = {}, __cache = {}, __cookies = {};
+if (!Array.prototype.toArray) {
+  Array.prototype.toArray = function() { return this; }; }
 function __mkEl(d) {
   var el = {__d: d};
   el.text = function() { return d.text; };
@@ -863,6 +888,8 @@ var java = {
   setContent: function(c, b) { result = c; if (b) baseUrl = b; },
   refreshExplore: function() {},
   toast: function() {}, longToast: function() {},
+  t2s: function(s) { return String(s); },
+  s2t: function(s) { return String(s); },
   log: function() {},
   md5Encode: function(s) { return __py_md5(String(s)); },
   md5Encode16: function(s) { return __py_md5(String(s)).slice(8, 24); },
@@ -1171,8 +1198,12 @@ class JsEngine:
         self.ctx.set("key", key)
         self.ctx.set("page", page)
         self.ctx.set("baseUrl", base_url or self.base)
-        self.ctx.set("result", result if isinstance(result, str)
-                     else json.dumps(result, ensure_ascii=False))
+        if isinstance(result, str):
+            self.ctx.set("result", result)
+        else:
+            self.ctx.set("__result_json",
+                         json.dumps(result, ensure_ascii=False))
+            self.ctx.eval("result = JSON.parse(__result_json);")
         self.ctx.eval("var __result_before = result;")
         # 直接eval能拿到最后一句表达式的值（Legado Rhino语义）；
         # 含return的代码会先抛SyntaxError（无副作用）再走函数包裹
@@ -1308,12 +1339,56 @@ def _eval_template(engine, text, kw):
     return re.sub(r"\{\{(.*?)\}\}", sub_expr, out, flags=re.S)
 
 
+def _eval_book_list_chain(engine, rule, text, final, kw):
+    """bookList链式规则：<js>变换</js>静态规则 / 静态规则<js>变换</js>
+    / $.data[*]@js:... 逐段应用。"""
+    parts = re.split(r"(<js>.*?</js>|@js:.*$)", rule.strip(),
+                     flags=re.S)
+    cur_text, cur_items = text, None
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith(("<js>", "@js:")):
+            val = engine.eval_js(
+                part, result=cur_items if cur_items is not None
+                else cur_text, base_url=final, key=kw)
+            if isinstance(val, list):
+                cur_items, cur_text = val, None
+            elif isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, list):
+                        cur_items, cur_text = parsed, None
+                        continue
+                except Exception:
+                    pass
+                cur_text, cur_items = val, None
+            elif val:
+                cur_items, cur_text = [val], None
+            else:
+                cur_items, cur_text = [], None
+        elif _is_json_rule(part):
+            try:
+                cur_items = jsonpath_list(
+                    json.loads(cur_text or ""), part.split("##")[0])
+            except Exception:
+                cur_items = []
+            cur_text = None
+        else:
+            nodes = eval_elements(parse_dom(cur_text or ""), part)
+            cur_items = [re.sub(r"\s+", " ", n.text()).strip()
+                         for n in nodes]
+            cur_text = None
+    return cur_items or []
+
+
 def _js_headers(engine, src, kw):
     """header含@js时执行取请求头。"""
     h = src.get("header") or ""
-    if isinstance(h, str) and ("@js" in h or "<js>" in h
+    if isinstance(h, str) and ("@js:" in h or "<js>" in h
                                or "{{" in h):
-        if h.strip().startswith(("@js", "<js>")):
+        if h.strip().startswith(("@js:", "<js>")):
             val = engine.eval_js(h, key=kw)
         else:
             val = _eval_template(engine, h, kw)
@@ -1348,7 +1423,7 @@ def _test_source_inner(src, timeout=15):
         return "unknown", "无搜索列表规则，无法判定", 0
     surl = src.get("searchUrl") or ""
     header_raw = src.get("header") or ""
-    needs_js = any("@js" in x or "<js>" in x for x in
+    needs_js = any("@js:" in x or "<js>" in x for x in
                    (surl, book_list_rule,
                     header_raw if isinstance(header_raw, str) else "")) \
         or bool(re.search(r"\{\{[^}]*(java\.|source\.|cookie\.)",
@@ -1373,13 +1448,13 @@ def _test_source_inner(src, timeout=15):
     for kw, desktop_retry in attempts:
         # 构建搜索请求（JS searchUrl先执行）
         surl_override = None
-        if engine is not None and ("@js" in surl or "<js>" in surl
+        if engine is not None and ("@js:" in surl or "<js>" in surl
                                    or "{{" in surl):
             try:
-                if surl.strip().startswith(("@js", "<js>")) and \
+                if surl.strip().startswith(("@js:", "<js>")) and \
                         "</js>" not in surl.strip()[:-6]:
                     val = engine.eval_js(surl, key=kw)
-                elif "@js" in surl or "<js>" in surl or \
+                elif "@js:" in surl or "<js>" in surl or \
                         re.search(r"\{\{[^}]*(java\.|source\.|"
                                   r"cookie\.)", surl):
                     val = _eval_template(engine, surl, kw)
@@ -1391,7 +1466,7 @@ def _test_source_inner(src, timeout=15):
                 surl_override = json.dumps(val, ensure_ascii=False)
             elif val:
                 surl_override = str(val)
-            elif "@js" in surl or "<js>" in surl:
+            elif "@js:" in surl or "<js>" in surl:
                 return "unknown", "searchUrl JS未返回地址", ms()
             if surl_override and "webView" in surl_override:
                 return "unknown", "搜索需webView，无法自动判定", ms()
@@ -1451,37 +1526,13 @@ def _test_source_inner(src, timeout=15):
             return "unknown", "搜索页要求验证码，无法判定", ms()
         # 列表规则：JS / JSONPath / HTML规则
         items = None
-        if engine is not None and ("@js" in book_list_rule
+        if engine is not None and ("@js:" in book_list_rule
                                    or "<js>" in book_list_rule):
             try:
-                bl = book_list_rule.strip()
-                if bl.startswith(("@js", "<js>")):
-                    val = engine.eval_js(bl, result=text,
-                                         base_url=final, key=kw)
-                else:
-                    # 静态规则取列表后交给JS变换
-                    head, _, tail = bl.partition("<js>")
-                    if _is_json_rule(head):
-                        try:
-                            pre = jsonpath_list(json.loads(text),
-                                                head.split("##")[0])
-                        except Exception:
-                            pre = []
-                    else:
-                        pre = [re.sub(r"\s+", " ", n.text()).strip()
-                               for n in eval_elements(
-                                   parse_dom(text), head)]
-                    val = engine.eval_js("<js>" + tail, result=pre,
-                                         base_url=final, key=kw)
+                items = _eval_book_list_chain(
+                    engine, book_list_rule, text, final, kw)
             except Exception as e:
                 return "unknown", f"bookList JS执行失败: {e}"[:160], ms()
-            if isinstance(val, str):
-                try:
-                    val = json.loads(val)
-                except Exception:
-                    val = [val] if val.strip() else []
-            items = val if isinstance(val, list) else \
-                ([val] if val else [])
             if items:
                 name = ""
                 first = items[0]
@@ -1534,7 +1585,7 @@ def test_source(src, timeout=15):
     rule = src.get("ruleSearch") or {}
     bl = rule.get("bookList") or "" if isinstance(rule, dict) else ""
     header_raw = src.get("header") or ""
-    needs_js = any("@js" in x or "<js>" in x for x in
+    needs_js = any("@js:" in x or "<js>" in x for x in
                    (src.get("searchUrl") or "", bl,
                     header_raw if isinstance(header_raw, str) else ""))
     if not needs_js or not HAS_QUICKJS:
@@ -4006,11 +4057,14 @@ class App:
                     badge, fg = panel.badge_of(i) \
                         if i < len(panel.sources) else ("", MUTED)
                     if panel.tree.exists(str(i)):
+                        # 按列名定位，避免加列后写错位
+                        cols = list(panel.tree["columns"])
                         vals = list(panel.tree.item(str(i), "values"))
-                        if len(vals) >= 7:
-                            vals[3] = STATUS_TEXT.get(st, st)
-                            vals[4] = ms
-                            vals[5] = info
+                        if len(vals) == len(cols):
+                            vals[cols.index("status")] = \
+                                STATUS_TEXT.get(st, st)
+                            vals[cols.index("resp")] = ms
+                            vals[cols.index("info")] = info
                             panel.tree.item(str(i), values=vals,
                                             tags=(st,))
                     self.update_stats()
