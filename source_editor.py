@@ -837,6 +837,8 @@ var Packages = new Proxy({}, { get: function(t, k) {
   return __dummy;
 }});
 var window = globalThis, self = globalThis;
+var JavaImporter = function() { return __dummy; };
+var importPackage = function() {}, importClass = function() {};
 var navigator = { userAgent: __ua };
 var document = { cookie: "", location: { href: "" },
   createElement: function() { return __dummy; },
@@ -1313,8 +1315,7 @@ def _probe_site(src, timeout):
         return "fail", f"需JS判定，但站点不可达（{type(e).__name__}），" \
                        "疑似失效"
     if status in (403, 429, 503):
-        return "unknown", f"需JS判定，站点返回HTTP {status}" \
-                          "（反爬/限流，无法确认）"
+        return "fail", f"站点返回HTTP {status}（反爬）"
     if status >= 400:
         return "unknown", f"需JS判定，站点返回HTTP {status}，无法确认"
     return "unknown", "需JS判定，站点可达（规则含JS，静态检验" \
@@ -1513,8 +1514,8 @@ def _test_source_inner(src, timeout=15):
         if status is None:
             continue
         if status in (403, 429, 503):
-            return "unknown", f"HTTP {status}（反爬/限流，无法判定，" \
-                              "不等于失效）", ms()
+            last = ("fail", f"HTTP {status}（反爬）", ms())
+            continue
         if status >= 400:
             last = ("fail", f"HTTP {status}", ms())
             continue
@@ -1523,7 +1524,7 @@ def _test_source_inner(src, timeout=15):
             continue
         if any(m in text for m in ("验证码", "人机验证", "captcha",
                                    "滑动验证", "请完成验证")):
-            return "unknown", "搜索页要求验证码，无法判定", ms()
+            return "fail", "搜索页要求验证码（反爬）", ms()
         # 列表规则：JS / JSONPath / HTML规则
         items = None
         if engine is not None and ("@js:" in book_list_rule
@@ -3843,8 +3844,6 @@ class App:
         tk.Label(top, text="书源库 · 书源制作 · 书源导入", bg=BG_HEAD,
                  fg=MUTED, font=(FONT, 9)).pack(side="left", padx=10,
                                                 pady=(6, 0))
-        tk.Label(top, text=f"库文件 {LIB_PATH}", bg=BG_HEAD, fg=MUTED,
-                 font=(FONT, 9)).pack(side="right", pady=(6, 0))
         cards = tk.Frame(header, bg=BG_HEAD)
         cards.pack(fill="x", padx=16, pady=(4, 12))
         self.stat_row = tk.Frame(cards, bg=BG_HEAD)
@@ -3898,7 +3897,7 @@ class App:
         if self.current_tab == "make":
             specs = (("lib_total", "书源库总数", TEXT, None),)
         elif self.current_tab == "imp":
-            specs = (("total", "导入总数", TEXT, None),
+            specs = (("total", "导入总数", TEXT, "__all__"),
                      ("enabled", "启用", OK_FG, "enabled"),
                      ("explore", "发现", TESTING_FG, "explore"),
                      ("search", "搜索", TESTING_FG, "search"),
@@ -3908,7 +3907,7 @@ class App:
                      ("dup", "重复", WARN_FG, "dup"),
                      ("libdup", "与库重复", WARN_FG, "libdup"))
         else:
-            specs = (("total", "书源总数", TEXT, None),
+            specs = (("total", "书源总数", TEXT, "__all__"),
                      ("enabled", "启用", OK_FG, "enabled"),
                      ("explore", "发现", TESTING_FG, "explore"),
                      ("search", "搜索", TESTING_FG, "search"),
@@ -3925,7 +3924,12 @@ class App:
     def _stat_click(self, filt):
         panel = self.lib_panel if self.current_tab == "lib" \
             else self.imp_panel
-        panel.stat_filter = None if panel.stat_filter == filt else filt
+        if filt == "__all__":
+            panel.stat_filter = None
+            panel.status_combo.set("全部")
+        else:
+            panel.stat_filter = None if panel.stat_filter == filt \
+                else filt
         panel.refresh()
 
     def update_stats(self):
@@ -3938,10 +3942,15 @@ class App:
             return
         panel = self.lib_panel if self.current_tab == "lib" \
             else self.imp_panel
-        counts = {"total": len(panel.sources), "ok": 0, "fail": 0,
+        # 顶部统计跟随当前分组（全部分组=总数）
+        group = getattr(panel, "group_value", "全部分组")
+        idxs = [i for i in range(len(panel.sources))
+                if group == "全部分组"
+                or group in groups_of(panel.sources[i])]
+        counts = {"total": len(idxs), "ok": 0, "fail": 0,
                   "unknown": 0, "dup": 0, "libdup": 0,
                   "enabled": 0, "explore": 0, "search": 0}
-        for i in range(len(panel.sources)):
+        for i in idxs:
             st = panel.status_of(i)
             if st in counts:
                 counts[st] += 1
@@ -3950,7 +3959,9 @@ class App:
                     counts[key] += 1
         for key, card in self.stat_cards.items():
             card.config(text=str(counts.get(key, 0)))
-            card.set_active(panel.stat_filter == key)
+            card.set_active(panel.stat_filter is None
+                            if key == "total"
+                            else panel.stat_filter == key)
 
     # ---------- 数据 ----------
     def save_library(self):
