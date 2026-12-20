@@ -61,7 +61,7 @@ DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 STATUS_TEXT = {"pending": "未测试", "testing": "测试中…", "ok": "有效",
                "fail": "失效", "unknown": "需JS判定", "dup": "重复",
                "libdup": "与库重复"}
-TYPE_TEXT = {0: "文本", 1: "听书", 2: "漫画", 3: "文件", 4: "视频"}
+TYPE_TEXT = {0: "小说", 1: "听书", 2: "漫画", 3: "文件", 4: "视频"}
 
 # ---------- 深色电视墙配色（与 IPTV管理 完全一致） ----------
 BG = "#0b1220"
@@ -1729,7 +1729,7 @@ def _item_field_rule(item, keywords, attr="text"):
 
 
 def generate_source(site_url, keyword="我的", log=lambda s: None,
-                    timeout=20):
+                    timeout=20, force_type=None):
     """自动分析网站生成书源。返回 (source_dict, report_lines)。"""
     report = []
     if not re.match(r"https?://", site_url):
@@ -1856,7 +1856,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
             break
     chapter_links = [d for d in d_root.iter_all()
                      if d.tag == "a" and re.search(
-                         r"第.{1,8}[章节回卷]", d.text())]
+                         r"第.{1,8}[章节回卷话]", d.text())]
     if toc_url and len(chapter_links) < 10:
         info_rules["tocUrl"] = toc_rule
         log(f"目录页分离：{toc_url}")
@@ -1871,7 +1871,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     chapter_list, chapter_name, chapter_url = "", "tag.a@text", "tag.a@href"
     best_toc = None
     for node, tag, cls, lst in toc_cands:
-        hits = sum(1 for x in lst if re.search(r"第.{1,8}[章节回卷]",
+        hits = sum(1 for x in lst if re.search(r"第.{1,8}[章节回卷话]",
                                                x.text()))
         if hits >= 5 and (best_toc is None or hits > best_toc[0]):
             best_toc = (hits, node, tag, cls, lst)
@@ -1883,7 +1883,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         for x in lst:
             a = next((d for d in x.iter_all()
                       if d.tag == "a" and d.attrs.get("href")), None)
-            if a and re.search(r"第.{1,8}[章节回卷]", a.text()):
+            if a and re.search(r"第.{1,8}[章节回卷话]", a.text()):
                 first_chapter_url = urljoin(t_final, a.attrs["href"])
                 break
         # 章节顺序检测
@@ -1904,6 +1904,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     # 正文
     content_rules = {"content": "", "nextContentUrl": "",
                      "replaceRegex": ""}
+    c_root = None
     if first_chapter_url:
         log(f"抓取正文 {first_chapter_url}")
         c_status, c_html, c_final = fetch(first_chapter_url,
@@ -1932,18 +1933,179 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
             if d.tag == "a" and "下一章" in d.text():
                 content_rules["nextContentUrl"] = "text.下一章@href"
                 break
+    # 漫画站识别：章节页图片多、正文文字少，或站名/网址含漫画
+    source_type = 0
+    if c_root is not None:
+        imgs = [d for d in c_root.iter_all() if d.tag == "img" and
+                (d.attrs.get("src") or d.attrs.get("data-src") or
+                 d.attrs.get("data-original"))]
+        comic_hint = any(k in (site_name + site_url).lower()
+                         for k in ("漫画", "manhua", "comic"))
+        if len(imgs) >= 4 and (comic_hint or
+                               len(c_root.text()) < len(imgs) * 120):
+            source_type = 2
+            attr = max(("src", "data-src", "data-original"),
+                       key=lambda a: sum(1 for d in imgs
+                                         if d.attrs.get(a)))
+            # 找图片最集中的容器
+            best, best_n = None, 0
+            for d in c_root.iter_all():
+                n = sum(1 for x in d.iter_all() if x.tag == "img")
+                if n > best_n and d.tag in ("div", "section",
+                                            "article"):
+                    best, best_n = d, n
+            content_rules = {
+                "content": (f"{_rule_for(best, c_root)}@tag.img@{attr}"
+                            if best is not None
+                            else f"tag.img@{attr}"),
+                "nextContentUrl": content_rules.get(
+                    "nextContentUrl", ""),
+                "replaceRegex": ""}
+            report.append(f"识别为漫画站，章节页{len(imgs)}张图，"
+                          f"正文规则取图片@{attr}")
+            log(report[-1])
+    # 视频站识别：详情页含m3u8/播放链接/player_aaaa
+    if source_type == 0 and (".m3u8" in d_html or
+                             "/vod/play/" in d_html or
+                             "player_aaaa" in d_html):
+        source_type = 4
+        play_links = [d for d in d_root.iter_all()
+                      if d.tag == "a" and d.attrs.get("href") and
+                      ("/vod/play/" in d.attrs["href"] or
+                       "播放" in d.text())]
+        if play_links:
+            chapter_list = "tag.a[href*=/vod/play/]" if any(
+                "/vod/play/" in d.attrs["href"]
+                for d in play_links) else "text.播放"
+            chapter_name, chapter_url = "text", "href"
+        content_rules = {
+            "content": "<js>var m=String(result).match("
+                       r"/https?:\/\/[^\s\"'<>\\]+\.m3u8"
+                       "[^\\s\"'<>\\\\]*/);"
+                       "m?m[0].replace(/\\\\\\//g,'/'):''</js>",
+            "nextContentUrl": "", "replaceRegex": ""}
+        m = re.search(r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*",
+                      d_html)
+        report.append("识别为视频站，类型设为视频；"
+                      + ("详情页含m3u8直链" if m else
+                         "播放页提取m3u8"))
+        log(report[-1])
+    # 发现页：首页导航分类/排行链接，逐个验证能取到书籍列表
+    explore_url, explore_rules = "", {"bookList": ""}
+    try:
+        nav, seen = [], set()
+        skip_words = ("首页", "登录", "注册", "搜索", "书架", "收藏",
+                      "排行说明", "客户端", "下载", "充值", "会员")
+        for d in root.iter_all():
+            if d.tag != "a" or not d.attrs.get("href"):
+                continue
+            title = d.text().strip()
+            href = urljoin(final, d.attrs["href"])
+            if not (2 <= len(title) <= 8) or href in seen:
+                continue
+            if urlparse(href).netloc != urlparse(final).netloc:
+                continue
+            if any(k in title for k in skip_words):
+                continue
+            if href.rstrip("/") == final.rstrip("/"):
+                continue
+            seen.add(href)
+            score = 2 if any(k in href.lower() for k in (
+                "sort", "category", "rank", "list", "book",
+                "fenlei", "paihang", "wanben", "lianzai")) else 0
+            score += 2 if any(k in title for k in (
+                "分类", "排行", "完本", "连载", "玄幻", "都市",
+                "言情", "武侠", "仙侠", "科幻", "历史", "军事",
+                "游戏", "灵异", "女生", "男生", "全部", "书库")) \
+                else 0
+            nav.append((score, title, href))
+        nav.sort(key=lambda x: -x[0])
+        entries = []
+        for _score, title, href in nav[:8]:
+            try:
+                e_status, e_html, e_final = fetch(
+                    href, charset=charset, timeout=timeout)
+                if e_status >= 400:
+                    continue
+                e_root = parse_dom(e_html)
+                e_cands = _repeated_items(e_root)
+                if not e_cands:
+                    continue
+                def e_score(c):
+                    node, tag, cls, items = c
+                    link_items = sum(1 for x in items if any(
+                        a.tag == "a" and a.attrs.get("href")
+                        for a in x.iter_all()))
+                    avg = sum(len(x.text()) for x in items) / len(items)
+                    return link_items * 10 + min(avg, 200) / 10
+                e_cands.sort(key=e_score, reverse=True)
+                node, tag, cls, items = e_cands[0]
+                if len(items) < 5:
+                    continue
+                entries.append({"title": title, "url": href})
+                if not explore_rules.get("bookList"):
+                    bl = f"{_rule_for(node, e_root)}@" + \
+                        (f"class.{cls}" if cls else f"tag.{tag}")
+                    first = items[0]
+                    links = [a for a in first.iter_all()
+                             if a.tag == "a" and a.attrs.get("href")]
+                    links.sort(key=lambda a: len(a.text().strip()),
+                               reverse=True)
+                    ml = links[0]
+                    if ml.classes():
+                        nr = f"class.{ml.classes()[0]}@text"
+                        ur = f"class.{ml.classes()[0]}@href"
+                    else:
+                        idx = links.index(ml)
+                        nr = f"tag.a.{idx}@text" if idx else "tag.a@text"
+                        ur = f"tag.a.{idx}@href" if idx else "tag.a@href"
+                    explore_rules = {
+                        "bookList": bl, "name": nr,
+                        "author": _item_field_rule(
+                            first, ("author", "writer")),
+                        "intro": _item_field_rule(
+                            first, ("intro", "desc", "summary")),
+                        "kind": _item_field_rule(
+                            first, ("kind", "category", "type")),
+                        "lastChapter": _item_field_rule(
+                            first, ("last", "new", "update")),
+                        "coverUrl": "tag.img@src" if any(
+                            x.tag == "img" for x in first.iter_all())
+                        else "",
+                        "bookUrl": ur, "wordCount": ""}
+                    v = eval_elements(e_root, bl)
+                    report.append(
+                        f"发现验证：{title} 列表{len(v)}条")
+                    log(report[-1])
+            except Exception:
+                continue
+        if entries and explore_rules.get("bookList"):
+            explore_url = json.dumps(entries, ensure_ascii=False)
+            report.append(f"发现页：{len(entries)}个分类入口")
+            log(report[-1])
+        else:
+            report.append("发现页：未识别到分类列表，留空")
+            log(report[-1])
+    except Exception as e:
+        report.append(f"发现页生成失败：{e}")
+        log(report[-1])
+    if force_type is not None:
+        source_type = force_type
+        report.append(f"类型按选择设为{TYPE_TEXT.get(force_type)}")
+        log(report[-1])
     source = {
         "bookSourceName": site_name,
         "bookSourceUrl": base,
         "bookSourceGroup": "自制书源",
-        "bookSourceType": 0,
+        "bookSourceType": source_type,
         "bookSourceComment": "由阅读书源编辑器自动生成",
         "customOrder": 0, "enabled": True, "enabledCookieJar": True,
-        "enabledExplore": False, "exploreUrl": "",
+        "enabledExplore": bool(explore_url),
+        "exploreUrl": explore_url,
         "respondTime": 180000, "weight": 0,
         "searchUrl": search_url,
         "ruleSearch": search_rules,
-        "ruleExplore": {"bookList": ""},
+        "ruleExplore": explore_rules,
         "ruleBookInfo": info_rules,
         "ruleToc": {"chapterList": chapter_list,
                     "chapterName": chapter_name,
@@ -3971,7 +4133,7 @@ class App:
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
                      ("dup", "重复", WARN_FG, "dup"),
                      ("libdup", "与库重复", WARN_FG, "libdup"),
-                     ("type0", "文本", TEXT, "type0"),
+                     ("type0", "小说", TEXT, "type0"),
                      ("type2", "漫画", TEXT, "type2"),
                      ("type1", "听书", TEXT, "type1"),
                      ("type4", "视频", TEXT, "type4"),
@@ -3985,7 +4147,7 @@ class App:
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
                      ("dup", "重复", WARN_FG, "dup"),
-                     ("type0", "文本", TEXT, "type0"),
+                     ("type0", "小说", TEXT, "type0"),
                      ("type2", "漫画", TEXT, "type2"),
                      ("type1", "听书", TEXT, "type1"),
                      ("type4", "视频", TEXT, "type4"),
@@ -4241,6 +4403,12 @@ class App:
         self.make_kw = self.entry(bar, width=14)
         self.make_kw.pack(side="left", padx=4)
         self.make_kw.insert(0, "我的")
+        self.label(bar, "类型", bold=True).pack(side="left", padx=(10, 4))
+        self.make_type = ttk.Combobox(
+            bar, width=10, state="readonly", style="Dark.TCombobox",
+            values=["自动识别", "小说", "漫画", "视频"])
+        self.make_type.pack(side="left", padx=4)
+        self.make_type.set("自动识别")
         self.label(bar, "分组", bold=True).pack(side="left", padx=(10, 4))
         self.make_group = self.entry(bar, width=14)
         self.make_group.pack(side="left", padx=4)
@@ -4252,7 +4420,7 @@ class App:
         self.btn(bar, "导出JSON", self.export_generated).pack(
             side="left", padx=4)
         hint = self.panel(self.tab_make)
-        self.label(hint, "输入小说站首页网址，自动分析搜索表单→搜索结果"
+        self.label(hint, "输入小说/漫画/视频站首页网址，自动分析搜索表单→搜索结果"
                    "→详情→目录→正文，生成阅读3.0书源并自验证每一步。"
                    "适用于有搜索表单的传统HTML站点；JS渲染/验证码/"
                    "登录站需生成后到书源库手动补规则。",
@@ -4291,7 +4459,10 @@ class App:
 
         def work():
             try:
-                source, report = generate_source(url, kw, log=log)
+                ftype = {"小说": 0, "漫画": 2, "视频": 4}.get(
+                    self.make_type.get())
+                source, report = generate_source(
+                    url, kw, log=log, force_type=ftype)
                 group = self.make_group.get().strip()
                 if group:
                     source["bookSourceGroup"] = group
