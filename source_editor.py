@@ -1977,9 +1977,13 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         if len(imgs) >= 4 and (comic_hint or
                                len(c_root.text()) < len(imgs) * 120):
             source_type = 2
-            attr = max(("src", "data-src", "data-original"),
-                       key=lambda a: sum(1 for d in imgs
-                                         if d.attrs.get(a)))
+            # 懒加载图 src 常是占位图，优先 data-original/data-src
+            attr = "src"
+            for cand in ("data-original", "data-src", "data-lazy-src"):
+                if sum(1 for d in imgs if d.attrs.get(cand)) >= \
+                        len(imgs) * 0.5:
+                    attr = cand
+                    break
             # 找图片最集中的容器
             best, best_n = None, 0
             for d in c_root.iter_all():
@@ -2007,15 +2011,12 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                       ("/vod/play/" in d.attrs["href"] or
                        "播放" in d.text())]
         if play_links:
-            chapter_list = "tag.a[href*=/vod/play/]" if any(
+            chapter_list = '@css:a[href*="/vod/play/"]' if any(
                 "/vod/play/" in d.attrs["href"]
                 for d in play_links) else "text.播放"
             chapter_name, chapter_url = "text", "href"
         content_rules = {
-            "content": "<js>var m=String(result).match("
-                       r"/https?:\/\/[^\s\"'<>\\]+\.m3u8"
-                       "[^\\s\"'<>\\\\]*/);"
-                       "m?m[0].replace(/\\\\\\//g,'/'):''</js>",
+            "content": "<js>var h=String(result).replace(/\\\\\\//g,'/');var ms=h.match(/https?:\\/\\/[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*/g)||[];var u='';for(var i=0;i<ms.length;i++){var m=ms[i];var j=m.lastIndexOf('https://');if(j>0)m=m.substring(j);if(m.indexOf('?url=')<0){u=m;break;}u=m;}u</js>",
             "nextContentUrl": "", "replaceRegex": ""}
         m = re.search(r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*",
                       d_html)
