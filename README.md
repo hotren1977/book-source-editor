@@ -6,14 +6,14 @@ Windows 桌面软件，界面风格与「IPTV管理」完全一致（深色电�
 ## 运行
 
 ```bat
-pip install requests
+pip install requests quickjs pycryptodome
 python source_editor.py
 ```
 
 打包 EXE：
 
 ```bat
-pip install requests pyinstaller
+pip install requests quickjs pycryptodome pyinstaller
 pyinstaller --onefile --windowed --name SourceEditor source_editor.py
 ```
 

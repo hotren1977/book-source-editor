@@ -19,7 +19,7 @@
 homepageModules、ruleReview.enabled 等）往返不丢失。
 
 打包 EXE（Windows）:
-    pip install requests pyinstaller
+    pip install requests quickjs pycryptodome pyinstaller
     pyinstaller --onefile --windowed --name SourceEditor source_editor.py
 运行目录带 data/ 文件夹（与 exe 同级）。
 """
@@ -179,15 +179,17 @@ def dup_map(sources):
 
 # ---------------- 网络 ----------------
 def fetch(url, method="GET", body=None, headers=None, charset=None,
-          timeout=15):
+          timeout=15, session=None):
     """返回 (status, text, final_url)。charset 为空时自动探测。"""
     hdrs = {"User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/json,*/*"}
     if headers:
         hdrs.update(headers)
     if HAS_REQUESTS:
-        r = requests.request(method, url, data=body, headers=hdrs,
-                             timeout=timeout, allow_redirects=True)
+        req_fn = session.request if session is not None \
+            else requests.request
+        r = req_fn(method, url, data=body, headers=hdrs,
+                   timeout=timeout, allow_redirects=True)
         raw, status, final = r.content, r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
@@ -599,9 +601,436 @@ def parse_headers(src):
     return {}
 
 
-def build_search_request(src, keyword):
+# ---------------- JS引擎（QuickJS）+ Legado java接口模拟 ----------------
+# 电脑端有效性检验用：执行 searchUrl/bookList/header 里的 @js/<js>，
+# 模拟 java.ajax/get/put/getString/md5/base64、source、cookie、cache、
+# org.jsoup 子集。webView/验证码/手动登录类仍无法判定。
+try:
+    import quickjs as _quickjs
+    HAS_QUICKJS = True
+except ImportError:
+    HAS_QUICKJS = False
+
+import base64 as _b64
+import hashlib as _hashlib
+
+_JS_LIB_CACHE = {}
+_JS_LIB_LOCK = threading.Lock()
+
+
+def _node_html(node):
+    attrs = "".join(f' {k}="{v}"' for k, v in node.attrs.items())
+    inner = "".join(node.text_parts)
+    for c in node.children:
+        inner += _node_html(c)
+    return f"<{node.tag}{attrs}>{inner}</{node.tag}>"
+
+
+def _elements_json(html, css):
+    root = parse_dom(html or "")
+    nodes = eval_elements(root, "@css:" + css) if css else [root]
+    out = []
+    for n in nodes[:200]:
+        out.append({"tag": n.tag, "html": _node_html(n),
+                    "text": re.sub(r"\s+", " ", n.text()).strip(),
+                    "attrs": n.attrs})
+    return json.dumps(out, ensure_ascii=False)
+
+
+_JS_PRELUDE = r"""
+var __vars = {}, __cache = {}, __cookies = {};
+function __mkEl(d) {
+  var el = {__d: d};
+  el.text = function() { return d.text; };
+  el.html = function() { return d.html; };
+  el.outerHtml = function() { return d.html; };
+  el.attr = function(k) { return (d.attrs && d.attrs[k]) || ""; };
+  el.hasAttr = function(k) { return !!(d.attrs && k in d.attrs); };
+  el.select = function(css) {
+    return __mkEls(JSON.parse(__py_select(d.html, css))); };
+  el.selectFirst = function(css) { var e = el.select(css);
+    return e.size() ? e.get(0) : null; };
+  el.getElementsByClass = function(c) { return el.select("." + c); };
+  el.getElementsByTag = function(t) { return el.select(t); };
+  el.getElementById = function(i) { return el.selectFirst("#" + i); };
+  el.children = function() { return el.select("> *"); };
+  el.tagName = function() { return d.tag; };
+  el.toString = function() { return d.html; };
+  return el;
+}
+function __mkEls(arr) {
+  var els = arr.map(__mkEl);
+  els.size = function() { return els.length; };
+  els.get = function(i) { return els[i]; };
+  els.first = function() { return els[0] || null; };
+  els.last = function() { return els[els.length - 1] || null; };
+  els.text = function() { return els.map(function(e){return e.text();})
+    .join(" "); };
+  els.html = function() { return els.map(function(e){return e.html();})
+    .join(""); };
+  els.attr = function(k) { return els.length ? els[0].attr(k) : ""; };
+  els.select = function(css) {
+    var out = [];
+    els.forEach(function(e) { e.select(css).forEach(function(x) {
+      out.push(x.__d); }); });
+    return __mkEls(out); };
+  return els;
+}
+var org = { jsoup: { Jsoup: {
+  parse: function(html) {
+    var els = __mkEls(JSON.parse(__py_select(html || "", "")));
+    return els.length ? els.get(0) : __mkEl(
+      {tag: "root", html: html || "", text: "", attrs: {}});
+  },
+  connect: function(url) { throw new Error("Jsoup.connect不支持"); }
+}}};
+var Packages = new Proxy({}, { get: function(t, k) {
+  if (k === "org") return org;
+  return new Proxy(function(){}, { get: function(t2, k2) {
+    return Packages[k]; }, apply: function() { return ""; } });
+}});
+var java = {
+  ajax: function(url, headers) {
+    return __py_ajax(String(url),
+      headers ? JSON.stringify(headers) : ""); },
+  connect: function(url, headers) {
+    var body = java.ajax(url, headers);
+    return { body: function() { return body; },
+             headers: function() { return {}; },
+             header: function() { return ""; },
+             statusCode: function() { return 200; },
+             url: function() { return url; } }; },
+  get: function(k) { return __vars[k] || ""; },
+  put: function(k, v) { __vars[k] = String(v); return String(v); },
+  getString: function(rule, content) {
+    return __py_get_string(String(rule),
+      content === undefined ? String(result || "") : String(content),
+      String(baseUrl || "")); },
+  getElements: function(rule, content) {
+    var html = content === undefined ? String(result || "")
+      : String(content);
+    return __mkEls(JSON.parse(__py_elements(html, String(rule)))); },
+  setContent: function(c, b) { result = c; if (b) baseUrl = b; },
+  refreshExplore: function() {},
+  toast: function() {}, log: function() {},
+  md5Encode: function(s) { return __py_md5(String(s)); },
+  md5Encode16: function(s) { return __py_md5(String(s)).slice(8, 24); },
+  digestHex: function(s, algo) {
+    return __py_digest(String(s), String(algo || "MD5")); },
+  base64Encode: function(s) { return __py_b64e(String(s)); },
+  base64Decode: function(s) { return __py_b64d(String(s)); },
+  base64DecodeToString: function(s) { return __py_b64d(String(s)); },
+  hexEncodeToString: function(s) { return __py_hexe(String(s)); },
+  hexDecodeToString: function(s) { return __py_hexd(String(s)); },
+  encodeURI: function(s, enc) { return encodeURIComponent(String(s)); },
+  timeFormat: function(t, fmt) {
+    return __py_time_format(String(t), String(fmt || "")); },
+  timeFormatUTC: function(t, fmt) {
+    return __py_time_format(String(t), String(fmt || "")); },
+  androidId: function() { return "0123456789abcdef"; },
+  getWebViewUA: function() { return __ua; },
+  createSymmetricCrypto: function(trans, key, iv) {
+    return {
+      encryptBase64: function(s) {
+        return __py_aes("enc", String(trans), String(key),
+          String(iv || ""), String(s)); },
+      encryptHex: function(s) {
+        return __py_aes("enchex", String(trans), String(key),
+          String(iv || ""), String(s)); },
+      decryptStr: function(s) {
+        return __py_aes("dec", String(trans), String(key),
+          String(iv || ""), String(s)); },
+      decrypt: function(s) {
+        return __py_aes("dec", String(trans), String(key),
+          String(iv || ""), String(s)); }
+    }; },
+  aesBase64DecodeToString: function(s, key, trans, iv) {
+    return __py_aes("dec", String(trans || "AES/CBC/PKCS5Padding"),
+      String(key), String(iv || ""), String(s)); },
+  startBrowser: function() {
+    throw new Error("需手动浏览器操作，无法自动判定"); },
+  startBrowserAwait: function() {
+    throw new Error("需手动浏览器操作，无法自动判定"); },
+  getVerificationCode: function() {
+    throw new Error("需验证码，无法自动判定"); },
+  getWebView: function() {
+    throw new Error("需webView，无法自动判定"); },
+  webView: function() {
+    throw new Error("需webView，无法自动判定"); },
+  importScript: function(url) { return __py_import(String(url)); },
+  readFile: function() { return ""; },
+  getCookie: function(url) { return __cookies[url] || ""; }
+};
+var cookie = {
+  getCookie: function(url) { return __cookies[url] || ""; },
+  setCookie: function(url, c) { __cookies[url] = c; },
+  removeCookie: function(url) { delete __cookies[url]; }
+};
+var cache = {
+  get: function(k) { return __cache[k] || ""; },
+  put: function(k, v) { __cache[k] = String(v); },
+  delete: function(k) { delete __cache[k]; },
+  getFromMemory: function(k) { return __cache[k] || ""; },
+  putMemory: function(k, v) { __cache[k] = String(v); }
+};
+"""
+
+
+class JsEngine:
+    """单书源的JS执行环境（QuickJS + java接口模拟）。"""
+
+    def __init__(self, src, session=None, timeout=15):
+        if not HAS_QUICKJS:
+            raise RuntimeError("未安装quickjs")
+        self.src = src
+        self.session = session
+        self.timeout = timeout
+        self.base = (src.get("bookSourceUrl") or "").split("#")[0]
+        self.headers = parse_headers(src)
+        ctx = _quickjs.Context()
+        ctx.set_memory_limit(256 * 1024 * 1024)
+        self.ctx = ctx
+        ctx.add_callable("__py_ajax", self._ajax)
+        ctx.add_callable("__py_select", _elements_json)
+        ctx.add_callable("__py_elements", self._elements)
+        ctx.add_callable("__py_get_string", self._get_string)
+        ctx.add_callable("__py_md5",
+                         lambda s: _hashlib.md5(
+                             s.encode()).hexdigest())
+        ctx.add_callable("__py_digest", self._digest)
+        ctx.add_callable("__py_b64e", lambda s: _b64.b64encode(
+            s.encode()).decode())
+        ctx.add_callable("__py_b64d", self._b64d)
+        ctx.add_callable("__py_hexe", lambda s: s.encode().hex())
+        ctx.add_callable("__py_hexd",
+                         lambda s: bytes.fromhex(s).decode(
+                             "utf-8", "replace"))
+        ctx.add_callable("__py_time_format", self._time_format)
+        ctx.add_callable("__py_aes", self._aes)
+        ctx.add_callable("__py_import", self._import_script)
+        ctx.set("__ua", UA)
+        ctx.eval(_JS_PRELUDE)
+        ctx.eval(
+            "var source = {key: %s, bookSourceUrl: %s, "
+            "bookSourceName: %s, getVariable: function() { "
+            "return __vars['__source_var'] || ''; }, "
+            "putVariable: function(v) { __vars['__source_var'] = "
+            "String(v); }, getLoginInfo: function() { return ''; }, "
+            "getLoginHeader: function() { return ''; }};"
+            % (json.dumps(self.base), json.dumps(self.base),
+               json.dumps(src.get("bookSourceName") or "")))
+        self._load_js_lib()
+
+    # -- python回调 --
+    def _ajax(self, url, headers_json=""):
+        url = urljoin(self.base, url)
+        hdrs = dict(self.headers)
+        if headers_json:
+            try:
+                extra = json.loads(headers_json)
+                if isinstance(extra, dict):
+                    hdrs.update({str(k): str(v)
+                                 for k, v in extra.items()})
+            except Exception:
+                pass
+        hdrs.setdefault("Referer", self.base)
+        _st, text, _f = fetch(url, headers=hdrs, timeout=self.timeout,
+                              session=self.session)
+        return text
+
+    def _elements(self, html, rule):
+        if rule.strip().startswith("$"):
+            try:
+                items = jsonpath_list(json.loads(html),
+                                      rule.split("##")[0])
+                return json.dumps(
+                    [{"tag": "json", "html": json.dumps(i,
+                     ensure_ascii=False), "text": str(i), "attrs": {}}
+                     for i in items], ensure_ascii=False)
+            except Exception:
+                return "[]"
+        root = parse_dom(html or "")
+        nodes = eval_elements(root, rule)
+        return json.dumps(
+            [{"tag": n.tag, "html": _node_html(n),
+              "text": re.sub(r"\s+", " ", n.text()).strip(),
+              "attrs": n.attrs} for n in nodes[:200]],
+            ensure_ascii=False)
+
+    def _get_string(self, rule, content, base_url):
+        rule = rule.strip()
+        if rule.startswith("$"):
+            try:
+                items = jsonpath_list(json.loads(content),
+                                      rule.split("##")[0])
+                return str(items[0]) if items else ""
+            except Exception:
+                return ""
+        root = parse_dom(content or "")
+        return eval_string(root, rule, base_url or self.base)
+
+    @staticmethod
+    def _digest(s, algo):
+        name = algo.lower().replace("-", "")
+        h = _hashlib.new(name if name in _hashlib.algorithms_guaranteed
+                         else "md5")
+        h.update(s.encode())
+        return h.hexdigest()
+
+    @staticmethod
+    def _b64d(s):
+        try:
+            return _b64.b64decode(s + "=" * (-len(s) % 4)).decode(
+                "utf-8", "replace")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _time_format(t, fmt):
+        try:
+            ts = int(float(t))
+            if ts > 10 ** 12:
+                ts //= 1000
+            py_fmt = (fmt.replace("yyyy", "%Y").replace("MM", "%m")
+                      .replace("dd", "%d").replace("HH", "%H")
+                      .replace("mm", "%M").replace("ss", "%S")) \
+                or "%Y-%m-%d %H:%M:%S"
+            return time.strftime(py_fmt, time.localtime(ts))
+        except Exception:
+            return str(t)
+
+    @staticmethod
+    def _aes(mode, trans, key, iv, data):
+        try:
+            from Crypto.Cipher import AES
+            from Crypto.Util.Padding import pad, unpad
+        except ImportError:
+            raise RuntimeError("AES需pycryptodome，未安装")
+        kb = key.encode()[:32].ljust(16, b"\0")[:32]
+        kb = kb[:16] if len(kb) not in (16, 24, 32) else kb
+        if "ECB" in trans.upper():
+            cipher = AES.new(kb, AES.MODE_ECB)
+        else:
+            ivb = (iv or key).encode()[:16].ljust(16, b"\0")
+            cipher = AES.new(kb, AES.MODE_CBC, ivb)
+        if mode.startswith("enc"):
+            raw = cipher.encrypt(pad(data.encode(), 16))
+            return raw.hex() if mode == "enchex" else \
+                _b64.b64encode(raw).decode()
+        raw = bytes.fromhex(data) if re.fullmatch(r"[0-9a-fA-F]+",
+                                                  data or "") \
+            and len(data) % 32 == 0 else _b64.b64decode(data)
+        return unpad(cipher.decrypt(raw), 16).decode("utf-8", "replace")
+
+    def _import_script(self, url):
+        code = self._fetch_lib(url)
+        self.ctx.eval(code)
+        return ""
+
+    def _fetch_lib(self, url):
+        with _JS_LIB_LOCK:
+            if url in _JS_LIB_CACHE:
+                return _JS_LIB_CACHE[url]
+        _st, text, _f = fetch(url, timeout=self.timeout,
+                              session=self.session)
+        with _JS_LIB_LOCK:
+            _JS_LIB_CACHE[url] = text
+        return text
+
+    def _load_js_lib(self):
+        lib = self.src.get("jsLib") or ""
+        if not lib.strip():
+            return
+        codes = []
+        if lib.strip().startswith("{"):
+            try:
+                mapping = json.loads(lib)
+                for url in mapping.values():
+                    if isinstance(url, str) and url.startswith("http"):
+                        codes.append(self._fetch_lib(url))
+            except Exception:
+                codes.append(lib)
+        else:
+            codes.append(lib)
+        for code in codes:
+            try:
+                self.ctx.eval(code)
+            except Exception:
+                pass    # jsLib部分失败不阻断，后续报错再判定
+
+    # -- 执行 --
+    def eval_js(self, code, result="", base_url="", key="", page=1):
+        """执行JS规则，返回Python值（str/list/dict/None）。"""
+        code = (code or "").strip()
+        for pre in ("@js:", "<js>"):
+            if code.startswith(pre):
+                code = code[len(pre):]
+        if code.endswith("</js>"):
+            code = code[:-5]
+        code = code.replace("{{key}}", key).replace("{{page}}",
+                                                    str(page))
+        self.ctx.set("key", key)
+        self.ctx.set("page", page)
+        self.ctx.set("baseUrl", base_url or self.base)
+        self.ctx.set("result", result if isinstance(result, str)
+                     else json.dumps(result, ensure_ascii=False))
+        self.ctx.eval("var __result_before = result;")
+        # 直接eval能拿到最后一句表达式的值（Legado Rhino语义）；
+        # 含return的代码会先抛SyntaxError（无副作用）再走函数包裹
+        attempts = [
+            code,
+            "(function(){ return (%s); })()" % code,
+            "(function(){ %s })()" % code,
+        ]
+        last_err = None
+        for i, wrapped in enumerate(attempts):
+            try:
+                val = self.ctx.eval(wrapped)
+            except Exception as e:
+                last_err = e
+                continue
+            if val is not None:
+                return self._convert(val)
+            # 无返回值时看 result 是否被改写
+            try:
+                cur = self.ctx.eval("result")
+                before = self.ctx.eval("__result_before")
+                if cur != before:
+                    return self._convert(cur)
+            except Exception:
+                pass
+            return None   # 已成功执行，无返回值就是无返回值
+        raise RuntimeError(str(last_err)[:200])
+
+    def _convert(self, val):
+        if val is None or isinstance(val, (str, int, float, bool)):
+            return val
+        # QuickJS Object/Array -> JSON往返
+        try:
+            self.ctx.set("__tmp_val", val)
+            text = self.ctx.eval(
+                "JSON.stringify(__tmp_val === undefined ? null "
+                ": __tmp_val)")
+            return json.loads(text) if text else None
+        except Exception:
+            return str(val)
+
+
+def _js_code_of(rule):
+    """规则含JS时返回JS代码，否则None。"""
+    r = (rule or "").strip()
+    if r.startswith("@js:") or r.startswith("<js>"):
+        return r
+    if "@js:" in r or "<js>" in r:
+        return r
+    return None
+
+
+
+def build_search_request(src, keyword, surl_override=None):
     """返回 (method,url,body,charset,headers) 或 None（JS源）。"""
-    surl = (src.get("searchUrl") or "").strip()
+    surl = (surl_override if surl_override is not None
+            else src.get("searchUrl") or "").strip()
     if not surl or "@js" in surl or "<js>" in surl or "webView" in surl:
         return None
     base = (src.get("bookSourceUrl") or "").split("#")[0]
@@ -662,80 +1091,198 @@ def _probe_site(src, timeout):
                       "无法执行，以轻悦时光实测为准）"
 
 
-def test_source(src, timeout=15):
+def _js_headers(engine, src, kw):
+    """header含@js时执行取请求头。"""
+    h = src.get("header") or ""
+    if isinstance(h, str) and ("@js" in h or "<js>" in h):
+        val = engine.eval_js(h, key=kw)
+        if isinstance(val, dict):
+            return {str(k): str(v) for k, v in val.items()}
+        if isinstance(val, str) and val.strip().startswith("{"):
+            try:
+                d = json.loads(val)
+                return {str(k): str(v) for k, v in d.items()}
+            except Exception:
+                pass
+        return {}
+    return parse_headers(src)
+
+
+def _test_source_inner(src, timeout=15):
     """真实执行搜索并用规则取数。返回 (status, info, ms)。
-    status: ok有效 / fail失效 / unknown无法判定（JS、反爬、验证码等，
-    不等于失效）。"""
+    status: ok有效 / fail失效 / unknown无法判定（反爬、验证码、
+    webView等，不等于失效）。含JS的源用QuickJS执行并模拟
+    Legado java接口（java.ajax/get/put/getString/md5/base64、
+    source/cookie/cache、org.jsoup子集、jsLib）。"""
     t0 = time.time()
+
+    def ms():
+        return int((time.time() - t0) * 1000)
+
     rule = src.get("ruleSearch") or {}
     if not isinstance(rule, dict):
         rule = {}
     book_list_rule = rule.get("bookList") or ""
     if not book_list_rule.strip():
         return "unknown", "无搜索列表规则，无法判定", 0
-    if "@js" in book_list_rule or "<js>" in book_list_rule:
-        st, info = _probe_site(src, timeout)
-        return st, info, int((time.time() - t0) * 1000)
-    kw = (rule.get("checkKeyWord") or "").strip()
-    if not kw or any(c in kw for c in "/{}$@"):
-        kw = "我的"
-    keywords = [kw] if kw != "我的" else ["我的", "斗破苍穹"]
+    surl = src.get("searchUrl") or ""
+    header_raw = src.get("header") or ""
+    needs_js = any("@js" in x or "<js>" in x for x in
+                   (surl, book_list_rule,
+                    header_raw if isinstance(header_raw, str) else ""))
+    engine = None
+    session = requests.Session() if HAS_REQUESTS else None
+    if needs_js:
+        if not HAS_QUICKJS:
+            st, info = _probe_site(src, timeout)
+            return st, info + "（未安装quickjs，无法执行JS规则）", ms()
+        try:
+            engine = JsEngine(src, session=session, timeout=timeout)
+        except Exception as e:
+            return "unknown", f"JS引擎初始化失败: {e}"[:120], ms()
+    kw0 = (rule.get("checkKeyWord") or "").strip()
+    if not kw0 or any(c in kw0 for c in "/{}$@"):
+        kw0 = "我的"
+    keywords = [kw0] if kw0 != "我的" else ["我的", "斗破苍穹"]
     last = None
     for kw in keywords:
-        req = build_search_request(src, kw)
+        # 构建搜索请求（JS searchUrl先执行）
+        surl_override = None
+        if engine is not None and ("@js" in surl or "<js>" in surl):
+            try:
+                val = engine.eval_js(surl, key=kw)
+            except Exception as e:
+                return "unknown", f"searchUrl JS执行失败: {e}"[:160], ms()
+            if isinstance(val, dict):
+                surl_override = json.dumps(val, ensure_ascii=False)
+            elif val:
+                surl_override = str(val)
+            else:
+                return "unknown", "searchUrl JS未返回地址", ms()
+            if "webView" in surl_override:
+                return "unknown", "搜索需webView，无法自动判定", ms()
+        req = build_search_request(src, kw, surl_override)
         if req is None:
             st, info = _probe_site(src, timeout)
-            return st, info, int((time.time() - t0) * 1000)
+            return st, info, ms()
         method, url, body, charset, opt_headers = req
-        headers = parse_headers(src)
+        try:
+            headers = _js_headers(engine, src, kw) \
+                if engine is not None else parse_headers(src)
+        except Exception as e:
+            return "unknown", f"header JS执行失败: {e}"[:160], ms()
         headers.update(opt_headers)
         if method == "POST":
             headers.setdefault("Content-Type",
                                "application/x-www-form-urlencoded")
         try:
             status, text, final = fetch(url, method, body, headers,
-                                        charset, timeout)
+                                        charset, timeout,
+                                        session=session)
         except Exception as e:
-            return "fail", f"请求失败: {type(e).__name__}", \
-                int((time.time() - t0) * 1000)
-        ms = int((time.time() - t0) * 1000)
+            return "fail", f"请求失败: {type(e).__name__}", ms()
         if status in (403, 429, 503):
             return "unknown", f"HTTP {status}（反爬/限流，无法判定，" \
-                              "不等于失效）", ms
+                              "不等于失效）", ms()
         if status >= 400:
-            return "fail", f"HTTP {status}", ms
-        if len(text) < 200:
-            last = ("fail", f"响应过短({len(text)}字)", ms)
+            return "fail", f"HTTP {status}", ms()
+        if len(text) < 50:
+            last = ("fail", f"响应过短({len(text)}字)", ms())
             continue
         if any(m in text for m in ("验证码", "人机验证", "captcha",
                                    "滑动验证", "请完成验证")):
-            return "unknown", "搜索页要求验证码，无法判定", ms
+            return "unknown", "搜索页要求验证码，无法判定", ms()
+        # 列表规则：JS / JSONPath / HTML规则
+        items = None
+        if engine is not None and ("@js" in book_list_rule
+                                   or "<js>" in book_list_rule):
+            try:
+                val = engine.eval_js(book_list_rule, result=text,
+                                     base_url=final, key=kw)
+            except Exception as e:
+                return "unknown", f"bookList JS执行失败: {e}"[:160], ms()
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    val = [val] if val.strip() else []
+            items = val if isinstance(val, list) else \
+                ([val] if val else [])
+            if items:
+                name = ""
+                first = items[0]
+                if isinstance(first, dict):
+                    name = str(first.get("name")
+                               or first.get("bookName") or "")
+                return "ok", f"JS搜索返回{len(items)}条" + \
+                    (f"，首条《{name[:20]}》" if name else ""), ms()
+            last = ("fail", "JS搜索无结果", ms())
+            continue
         if book_list_rule.strip().startswith("$"):
             try:
                 data = json.loads(text)
                 items = jsonpath_list(data,
                                       book_list_rule.split("##")[0])
                 if items:
-                    return "ok", f"搜索返回{len(items)}条", ms
-                last = ("fail", "JSON搜索无结果", ms)
+                    return "ok", f"搜索返回{len(items)}条", ms()
+                last = ("fail", "JSON搜索无结果", ms())
                 continue
             except Exception:
                 return "unknown", "响应非JSON（可能需登录/JS），" \
-                                  "无法判定", ms
+                                  "无法判定", ms()
         root = parse_dom(text)
         items = eval_elements(root, book_list_rule)
         if items:
             name = eval_string(items[0], rule.get("name") or "", final)
             if name:
                 return "ok", f"搜索返回{len(items)}条，首条" \
-                             f"《{name[:20]}》", ms
-            return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms
+                             f"《{name[:20]}》", ms()
+            return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms()
         if kw in text:
             last = ("unknown", "页面含关键词但列表规则未命中"
-                               "（可能需JS渲染/规则已变）", ms)
+                               "（可能需JS渲染/规则已变）", ms())
         else:
-            last = ("fail", "搜索无结果（列表规则未命中）", ms)
+            last = ("fail", "搜索无结果（列表规则未命中）", ms())
     return last
+
+
+
+def _test_source_child(src, timeout, q):
+    try:
+        q.put(_test_source_inner(src, timeout))
+    except Exception as e:
+        q.put(("unknown", f"检验异常: {e}"[:160], 0))
+
+
+def test_source(src, timeout=15):
+    """含JS的源放子进程执行：死循环JS超时杀进程，不卡死检验。
+    （QuickJS时间限制与Python回调冲突，只能靠进程隔离。）"""
+    rule = src.get("ruleSearch") or {}
+    bl = rule.get("bookList") or "" if isinstance(rule, dict) else ""
+    header_raw = src.get("header") or ""
+    needs_js = any("@js" in x or "<js>" in x for x in
+                   (src.get("searchUrl") or "", bl,
+                    header_raw if isinstance(header_raw, str) else ""))
+    if not needs_js or not HAS_QUICKJS:
+        return _test_source_inner(src, timeout)
+    import multiprocessing as mp
+    t0 = time.time()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_test_source_child,
+                       args=(src, timeout, q), daemon=True)
+    proc.start()
+    proc.join(timeout * 3 + 15)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(5)
+        return "unknown", "JS执行超时（疑似死循环/站点无响应）", \
+            int((time.time() - t0) * 1000)
+    try:
+        return q.get_nowait()
+    except Exception:
+        return "unknown", "JS子进程无结果", \
+            int((time.time() - t0) * 1000)
 
 
 # ---------------- 书源自动制作 ----------------
@@ -3524,4 +4071,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing as _mp
+    _mp.freeze_support()   # PyInstaller打包后子进程检验需要
     main()
