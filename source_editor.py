@@ -55,6 +55,9 @@ SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
 UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0.0.0 Safari/537.36")
 STATUS_TEXT = {"pending": "未测试", "testing": "测试中…", "ok": "有效",
                "fail": "失效", "unknown": "需JS判定", "dup": "重复",
                "libdup": "与库重复"}
@@ -1153,8 +1156,10 @@ def _test_source_inner(src, timeout=15):
     if not kw0 or any(c in kw0 for c in "/{}$@"):
         kw0 = "我的"
     keywords = [kw0] if kw0 != "我的" else ["我的", "斗破苍穹"]
+    # 尝试序列：换关键词 -> 最后桌面UA+先访首页拿cookie再搜
+    attempts = [(k, False) for k in keywords] + [(keywords[-1], True)]
     last = None
-    for kw in keywords:
+    for kw, desktop_retry in attempts:
         # 构建搜索请求（JS searchUrl先执行）
         surl_override = None
         if engine is not None and ("@js" in surl or "<js>" in surl):
@@ -1181,20 +1186,37 @@ def _test_source_inner(src, timeout=15):
         except Exception as e:
             return "unknown", f"header JS执行失败: {e}"[:160], ms()
         headers.update(opt_headers)
+        if desktop_retry:
+            headers["User-Agent"] = DESKTOP_UA
+            if engine is not None:
+                engine.headers["User-Agent"] = DESKTOP_UA
+            base = (src.get("bookSourceUrl") or "").split("#")[0]
+            if base.startswith("http"):
+                try:
+                    fetch(base, headers=headers,
+                          timeout=min(timeout, 10), session=session)
+                except Exception:
+                    pass
         if method == "POST":
             headers.setdefault("Content-Type",
                                "application/x-www-form-urlencoded")
-        try:
-            status, text, final = fetch(url, method, body, headers,
-                                        charset, timeout,
-                                        session=session)
-        except Exception as e:
-            return "fail", f"请求失败: {type(e).__name__}", ms()
+        status = text = final = None
+        for _try in range(2):      # 超时/连接失败自动重试一次
+            try:
+                status, text, final = fetch(url, method, body, headers,
+                                            charset, timeout,
+                                            session=session)
+                break
+            except Exception as e:
+                last = ("fail", f"请求失败: {type(e).__name__}", ms())
+        if status is None:
+            continue
         if status in (403, 429, 503):
             return "unknown", f"HTTP {status}（反爬/限流，无法判定，" \
                               "不等于失效）", ms()
         if status >= 400:
-            return "fail", f"HTTP {status}", ms()
+            last = ("fail", f"HTTP {status}", ms())
+            continue
         if len(text) < 50:
             last = ("fail", f"响应过短({len(text)}字)", ms())
             continue
@@ -2661,6 +2683,8 @@ class SourcePanel(tk.Frame):
                                    lambda e: self.refresh())
             app.btn(bar2, "删除失效项", self.delete_failed).pack(
                 side="left", padx=10)
+            app.btn(bar2, "导出检验报告", self.export_report).pack(
+                side="left", padx=4)
             app.label(bar2, "并发", muted=True).pack(side="left",
                                                      padx=(6, 2))
             ttk.Spinbox(bar2, from_=1, to=64, width=5,
@@ -2862,6 +2886,27 @@ class SourcePanel(tk.Frame):
         for i in sorted(idxs, reverse=True):
             del self.sources[i]
         self.after_change(f"已删除 {len(idxs)} 个失效书源")
+
+    def export_report(self):
+        path = filedialog.asksaveasfilename(
+            title="导出检验报告", defaultextension=".csv",
+            initialfile="检验报告.csv",
+            filetypes=[("CSV文件", "*.csv")])
+        if not path:
+            return
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["书源名称", "分组", "状态", "检验说明",
+                        "响应ms", "书源URL"])
+            for i, s in enumerate(self.sources):
+                st = self.app.status.get(src_key(s), {})
+                w.writerow([s.get("bookSourceName") or "",
+                            s.get("bookSourceGroup") or "",
+                            STATUS_TEXT.get(self.status_of(i), ""),
+                            st.get("info", ""), st.get("ms", ""),
+                            s.get("bookSourceUrl") or ""])
+        self.app.set_status(f"检验报告已导出到 {path}")
 
     def clear_all(self):
         if self.sources and messagebox.askyesno(
@@ -3345,7 +3390,7 @@ class App:
         self.testing = False
         self.stop_event = threading.Event()
         self.result_q = queue.Queue()
-        self.workers_var = tk.IntVar(value=16)
+        self.workers_var = tk.IntVar(value=8)
         self.timeout_var = tk.IntVar(value=15)
         self.generated = None
         self.current_tab = "lib"
