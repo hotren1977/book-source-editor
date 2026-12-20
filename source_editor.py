@@ -151,7 +151,11 @@ def src_key(src):
 def parse_sources_text(text):
     """解析书源JSON文本：数组/单对象都接受，只保留含 bookSourceUrl 的。"""
     text = text.strip().lstrip("﻿")
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # 部分源站JSON字符串里含裸控制字符，宽松解析
+        data = json.loads(text, strict=False)
     if isinstance(data, dict):
         # 兼容 {"sources":[...]} 之类包装
         for k in ("sources", "bookSources", "data", "list"):
@@ -191,7 +195,7 @@ def dup_map(sources):
 
 # ---------------- 网络 ----------------
 def fetch(url, method="GET", body=None, headers=None, charset=None,
-          timeout=15, session=None):
+          timeout=15, session=None, max_bytes=32 * 1024 * 1024):
     """返回 (status, text, final_url)。charset 为空时自动探测。"""
     hdrs = {"User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/json,*/*"}
@@ -234,7 +238,7 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
                                    allow_redirects=True, verify=False)
             if session is not None:
                 session.cookies.update(legacy.cookies)
-        raw = r.content[:2 * 1024 * 1024]
+        raw = r.content[:max_bytes]
         status, final = r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
@@ -1507,9 +1511,9 @@ def _test_source_inner(src, timeout=15):
         status = text = final = None
         for _try in range(2):      # 超时/连接失败自动重试一次
             try:
-                status, text, final = fetch(url, method, body, headers,
-                                            charset, timeout,
-                                            session=session)
+                status, text, final = fetch(
+                    url, method, body, headers, charset, timeout,
+                    session=session, max_bytes=2 * 1024 * 1024)
                 break
             except Exception as e:
                 last = ("fail", f"请求失败: {type(e).__name__}", ms())
