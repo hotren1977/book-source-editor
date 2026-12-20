@@ -200,8 +200,17 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
     if HAS_REQUESTS:
         req_fn = session.request if session is not None \
             else requests.request
-        r = req_fn(method, url, data=body, headers=hdrs,
-                   timeout=timeout, allow_redirects=True)
+        try:
+            r = req_fn(method, url, data=body, headers=hdrs,
+                       timeout=timeout, allow_redirects=True)
+        except requests.exceptions.SSLError:
+            # 证书过期/自签的站点很多，Legado能开的这里也放行重试
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r = req_fn(method, url, data=body, headers=hdrs,
+                           timeout=timeout, allow_redirects=True,
+                           verify=False)
         raw, status, final = r.content, r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
@@ -337,40 +346,70 @@ def _select_segment(nodes, seg):
         for n in nodes:
             out.extend(n.children)
         return out
-    m = re.match(r"^(class|id|tag|text)\.([^.@!:\s]+)((?:[.!:][-\d:]+)?)$",
-                 seg)
-    if m:
-        kind, name, spec = m.groups()
-        for n in nodes:
-            found = []
-            for d in n.iter_all():
-                if d is n and kind != "text":
-                    continue
-                if kind == "class" and name in d.classes():
-                    found.append(d)
-                elif kind == "id" and d.attrs.get("id") == name:
-                    found.append(d)
-                elif kind == "tag" and d.tag == name.lower():
-                    found.append(d)
-                elif kind == "text" and name in d.text() and \
-                        not any(name in c.text() for c in d.children):
-                    found.append(d)
-            out.extend(_pick(found, spec))
-        return out
+    m = re.match(r"^(class|id|tag|text)\.(.+)$", seg)
+    if m and not seg.startswith("@"):
+        kind, rest = m.groups()
+        # class.a b c!0 / class.a.1 / class.a[0:4] 等写法
+        spec = ""
+        sm = re.search(r"(\[\d*:\d*\]|[.!:][-\d:]+)$", rest)
+        if sm and kind == "class":
+            spec, rest = sm.group(1), rest[:sm.start()]
+        names = rest.split()
+        name = names[0] if names else ""
+        if kind != "class" and len(names) > 1:
+            m = None
+        else:
+            for n in nodes:
+                found = []
+                for d in n.iter_all():
+                    if d is n and kind != "text":
+                        continue
+                    if kind == "class" and all(
+                            c in d.classes() for c in names):
+                        found.append(d)
+                    elif kind == "id" and d.attrs.get("id") == name:
+                        found.append(d)
+                    elif kind == "tag" and d.tag == name.lower():
+                        found.append(d)
+                    elif kind == "text" and name in d.text() and \
+                            not any(name in c.text()
+                                    for c in d.children):
+                        found.append(d)
+                if spec.startswith("["):
+                    lo, _, hi = spec[1:-1].partition(":")
+                    found = found[int(lo) if lo else None:
+                                  int(hi) if hi else None]
+                    out.extend(found)
+                else:
+                    out.extend(_pick(found, spec))
+            return out
     # CSS子集：tag/.cls(可多个)/#id/[attr]/空格后代/>子级/:nth-child
-    seg = seg.replace(">", " > ")
+    seg = re.sub(r"\s*>\s*", " > ", seg)
+    # +兄弟组合符，但不拆 :nth-child(n+1) 括号内的+
+    seg = re.sub(r"\s*\+\s*(?![^()]*\))", " + ", seg)
     cur = nodes
-    child_only = False
+    child_only = sibling = False
     for part in seg.split():
         if part == ">":
             child_only = True
             continue
+        if part == "+":
+            sibling = True
+            continue
         part = part.split(",")[0]
-        nth = None
-        nm = re.search(r":nth-child\((\d+)\)|:first-child|:last-child",
-                       part)
+        nth = not_sel = has_sel = None
+        nm = re.search(r":nth-child\(([^)]+)\)|:first-child"
+                       r"|:last-child", part)
         if nm:
             nth = nm.group(0)
+            part = part[:nm.start()] + part[nm.end():]
+        nm = re.search(r":not\(([^)]+)\)", part)
+        if nm:
+            not_sel = nm.group(1)
+            part = part[:nm.start()] + part[nm.end():]
+        nm = re.search(r":has\(([^)]+)\)", part)
+        if nm:
+            has_sel = nm.group(1)
             part = part[:nm.start()] + part[nm.end():]
         mm = re.match(r"^([a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)"
                       r"(\[[^\]]+\])?((?:[.!:][-\d:]+)?)$", part)
@@ -379,8 +418,14 @@ def _select_segment(nodes, seg):
         tag, clsids, attr, spec = mm.groups()
         nxt = []
         for n in cur:
-            pool = n.children if child_only else \
-                [d for d in n.iter_all() if d is not n]
+            if sibling and n.parent is not None:
+                sibs = n.parent.children
+                i = sibs.index(n)
+                pool = sibs[i + 1:i + 2]
+            elif child_only:
+                pool = n.children
+            else:
+                pool = [d for d in n.iter_all() if d is not n]
             found = []
             for d in pool:
                 if tag and d.tag != tag.lower():
@@ -403,17 +448,39 @@ def _select_segment(nodes, seg):
                         if v and v not in d.attrs.get(k, ""):
                             continue
                 found.append(d)
+            if not_sel:
+                bad = set()
+                for d in found:
+                    bad.update(id(x) for x in
+                               _select_segment([d.parent or d],
+                                               not_sel))
+                found = [d for d in found if id(d) not in bad]
+            if has_sel:
+                found = [d for d in found
+                         if _select_segment([d], has_sel)]
             if nth:
                 if nth == ":first-child":
                     found = found[:1]
                 elif nth == ":last-child":
                     found = found[-1:]
                 else:
-                    i = int(re.search(r"\d+", nth).group()) - 1
-                    found = found[i:i + 1]
+                    expr = re.search(r"\(([^)]+)\)", nth).group(1)
+                    if expr.isdigit():
+                        i = int(expr) - 1
+                        found = found[i:i + 1]
+                    elif expr in ("odd", "even"):
+                        found = found[0::2] if expr == "odd" \
+                            else found[1::2]
+                    else:
+                        mm2 = re.match(r"(\d*)n(?:\+(\d+))?", expr)
+                        if mm2:
+                            a = int(mm2.group(1) or 1)
+                            b = int(mm2.group(2) or 0)
+                            found = [d for i, d in enumerate(found, 1)
+                                     if i >= b and (i - b) % a == 0]
             nxt.extend(_pick(found, spec))
         cur = nxt
-        child_only = False
+        child_only = sibling = False
         if not cur:
             break
     return cur
@@ -574,33 +641,68 @@ def eval_string(root, rule, base_url=""):
 
 
 def jsonpath_list(data, rule):
-    """极简JSONPath：$.a.b[*] / $.a[0].b"""
+    """JSONPath子集：$.a.b[*] / $.a.* / $..key / data.bookList /
+    @JSon:$.data.* / .data[*]"""
     rule = (rule or "").strip()
+    rule = re.sub(r"^@json:", "", rule, flags=re.I)
+    if rule.startswith("."):
+        rule = "$" + rule
     if not rule.startswith("$"):
-        return []
+        if re.fullmatch(r"[\w-]+(\.[\w-]+|\[\*\]|\[\d+\])*",
+                        rule):
+            rule = "$." + rule
+        else:
+            return []
     cur = [data]
-    for tok in re.findall(r"\.([\w-]+)|\[(\*|\d+)\]", rule[1:]):
-        key, idx = tok
+    tokens = re.findall(r"\.\.(\w[\w-]*)|\.([\w-]+)|\.\*"
+                        r"|\[(\*|\d+)\]|\['([^']+)'\]", rule[1:])
+    for rec, key, idx, qkey in tokens:
+        key = key or qkey
         nxt = []
         for item in cur:
-            if key and isinstance(item, dict) and key in item:
-                nxt.append(item[key])
-            elif idx == "*" and isinstance(item, list):
-                nxt.extend(item)
+            if rec:
+                stack = [item]
+                while stack:
+                    x = stack.pop()
+                    if isinstance(x, dict):
+                        if rec in x:
+                            nxt.append(x[rec])
+                        stack.extend(x.values())
+                    elif isinstance(x, list):
+                        stack.extend(x)
+            elif key:
+                if isinstance(item, dict) and key in item:
+                    nxt.append(item[key])
+            elif idx == "*" or (not idx and not key):
+                if isinstance(item, list):
+                    nxt.extend(item)
+                elif isinstance(item, dict):
+                    nxt.extend(item.values())
             elif idx.isdigit() and isinstance(item, list) and \
                     int(idx) < len(item):
                 nxt.append(item[int(idx)])
         cur = nxt
         if not cur:
             break
+    # 末尾是列表时展开一层（$.data 返回数组本身也算列表）
+    if len(cur) == 1 and isinstance(cur[0], list):
+        return cur[0]
     return cur
+
+
+def _is_json_rule(rule):
+    r = (rule or "").strip()
+    if r.startswith(("class.", "tag.", "id.", "text.", "@css")):
+        return False
+    return r.startswith(("$", "@JSon", "@json", "@JSON")) or bool(
+        re.fullmatch(r"[\w-]+(\.[\w-]+|\[\*\])+", r))
 
 
 # ---------------- 有效性检验 ----------------
 def parse_headers(src):
     h = src.get("header") or ""
     if isinstance(h, dict):
-        return h
+        return {str(k): str(v) for k, v in h.items()}
     h = h.strip()
     if h.startswith("{"):
         try:
@@ -696,11 +798,29 @@ var org = { jsoup: { Jsoup: {
   },
   connect: function(url) { throw new Error("Jsoup.connect不支持"); }
 }}};
+function __dummyFn() { return __dummy; }
+var __dummy = new Proxy(__dummyFn, {
+  get: function(t, k) {
+    if (k === Symbol.toPrimitive) return function() { return ""; };
+    if (k === "length") return 0;
+    return __dummy; },
+  apply: function() { return __dummy; },
+  construct: function() { return __dummy; }
+});
 var Packages = new Proxy({}, { get: function(t, k) {
   if (k === "org") return org;
-  return new Proxy(function(){}, { get: function(t2, k2) {
-    return Packages[k]; }, apply: function() { return ""; } });
+  return __dummy;
 }});
+var window = globalThis, self = globalThis;
+var navigator = { userAgent: __ua };
+var document = { cookie: "", location: { href: "" },
+  createElement: function() { return __dummy; },
+  getElementById: function() { return null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return []; } };
+var location = document.location;
+var localStorage = { getItem: function() { return null; },
+  setItem: function() {}, removeItem: function() {} };
 var java = {
   ajax: function(url, headers) {
     return __py_ajax(String(url),
@@ -712,7 +832,25 @@ var java = {
              header: function() { return ""; },
              statusCode: function() { return 200; },
              url: function() { return url; } }; },
-  get: function(k) { return __vars[k] || ""; },
+  get: function(k, headers) {
+    if (typeof k === "string" && /^https?:/.test(k) &&
+        headers !== undefined) {
+      var body = java.ajax(k, headers);
+      return { body: function() { return body; },
+               headers: function(n) { return ""; },
+               header: function(n) { return ""; },
+               statusCode: function() { return 200; },
+               url: function() { return k; } };
+    }
+    return __vars[k] || ""; },
+  post: function(url, body, headers) {
+    var b = __py_post(String(url), String(body || ""),
+      headers ? JSON.stringify(headers) : "");
+    return { body: function() { return b; },
+             headers: function(n) { return ""; },
+             header: function(n) { return ""; },
+             statusCode: function() { return 200; },
+             url: function() { return url; } }; },
   put: function(k, v) { __vars[k] = String(v); return String(v); },
   getString: function(rule, content) {
     return __py_get_string(String(rule),
@@ -724,7 +862,8 @@ var java = {
     return __mkEls(JSON.parse(__py_elements(html, String(rule)))); },
   setContent: function(c, b) { result = c; if (b) baseUrl = b; },
   refreshExplore: function() {},
-  toast: function() {}, log: function() {},
+  toast: function() {}, longToast: function() {},
+  log: function() {},
   md5Encode: function(s) { return __py_md5(String(s)); },
   md5Encode16: function(s) { return __py_md5(String(s)).slice(8, 24); },
   digestHex: function(s, algo) {
@@ -732,6 +871,10 @@ var java = {
   base64Encode: function(s) { return __py_b64e(String(s)); },
   base64Decode: function(s) { return __py_b64d(String(s)); },
   base64DecodeToString: function(s) { return __py_b64d(String(s)); },
+  base64DecodeToByteArray: function(s) {
+    return JSON.parse(__py_b64bytes(String(s))); },
+  hexDecodeToByteArray: function(s) {
+    return JSON.parse(__py_hexbytes(String(s))); },
   hexEncodeToString: function(s) { return __py_hexe(String(s)); },
   hexDecodeToString: function(s) { return __py_hexd(String(s)); },
   encodeURI: function(s, enc) { return encodeURIComponent(String(s)); },
@@ -803,6 +946,11 @@ class JsEngine:
         ctx.set_memory_limit(256 * 1024 * 1024)
         self.ctx = ctx
         ctx.add_callable("__py_ajax", self._ajax)
+        ctx.add_callable("__py_post", self._post)
+        ctx.add_callable("__py_b64bytes", lambda s: json.dumps(
+            list(_b64.b64decode(s + "=" * (-len(s) % 4)))))
+        ctx.add_callable("__py_hexbytes", lambda s: json.dumps(
+            list(bytes.fromhex(s))))
         ctx.add_callable("__py_select", _elements_json)
         ctx.add_callable("__py_elements", self._elements)
         ctx.add_callable("__py_get_string", self._get_string)
@@ -824,13 +972,20 @@ class JsEngine:
         ctx.eval(_JS_PRELUDE)
         ctx.eval(
             "var source = {key: %s, bookSourceUrl: %s, "
-            "bookSourceName: %s, getVariable: function() { "
+            "bookSourceName: %s, bookSourceComment: %s, "
+            "getKey: function() { return %s; }, "
+            "getVariable: function() { "
             "return __vars['__source_var'] || ''; }, "
             "putVariable: function(v) { __vars['__source_var'] = "
             "String(v); }, getLoginInfo: function() { return ''; }, "
-            "getLoginHeader: function() { return ''; }};"
+            "getLoginInfoMap: function() { return {}; }, "
+            "getLoginHeader: function() { return ''; }, "
+            "putLoginHeader: function() {}, "
+            "removeLoginHeader: function() {}};"
             % (json.dumps(self.base), json.dumps(self.base),
-               json.dumps(src.get("bookSourceName") or "")))
+               json.dumps(src.get("bookSourceName") or ""),
+               json.dumps(src.get("bookSourceComment") or ""),
+               json.dumps(self.base)))
         self._load_js_lib()
 
     # -- python回调 --
@@ -846,7 +1001,30 @@ class JsEngine:
             except Exception:
                 pass
         hdrs.setdefault("Referer", self.base)
-        _st, text, _f = fetch(url, headers=hdrs, timeout=self.timeout,
+        try:
+            _st, text, _f = fetch(url, headers=hdrs,
+                                  timeout=self.timeout,
+                                  session=self.session)
+        except Exception:
+            return ""
+        return text
+
+    def _post(self, url, body, headers_json=""):
+        url = urljoin(self.base, url)
+        hdrs = dict(self.headers)
+        if headers_json:
+            try:
+                extra = json.loads(headers_json)
+                if isinstance(extra, dict):
+                    hdrs.update({str(k): str(v)
+                                 for k, v in extra.items()})
+            except Exception:
+                pass
+        hdrs.setdefault("Referer", self.base)
+        hdrs.setdefault("Content-Type",
+                        "application/x-www-form-urlencoded")
+        _st, text, _f = fetch(url, "POST", body, hdrs,
+                              timeout=self.timeout,
                               session=self.session)
         return text
 
@@ -918,7 +1096,16 @@ class JsEngine:
             from Crypto.Util.Padding import pad, unpad
         except ImportError:
             raise RuntimeError("AES需pycryptodome，未安装")
-        kb = key.encode()[:32].ljust(16, b"\0")[:32]
+        if isinstance(key, (list, tuple)):
+            kb = bytes(key)
+        elif str(key).strip().startswith("["):
+            try:
+                kb = bytes(json.loads(key))
+            except Exception:
+                kb = str(key).encode()
+        else:
+            kb = str(key).encode()
+        kb = kb[:32].ljust(16, b"\0")[:32]
         kb = kb[:16] if len(kb) not in (16, 24, 32) else kb
         if "ECB" in trans.upper():
             cipher = AES.new(kb, AES.MODE_ECB)
@@ -1103,11 +1290,33 @@ def _probe_site(src, timeout):
                       "无法执行，以轻悦时光实测为准）"
 
 
+def _eval_template(engine, text, kw):
+    """URL/header里混排 <js>..</js> 与 {{JS表达式}} 时逐段求值拼接。"""
+    def sub_js(m):
+        val = engine.eval_js(m.group(1), key=kw)
+        return "" if val is None else str(val)
+    out = re.sub(r"<js>(.*?)</js>", sub_js, text, flags=re.S)
+
+    def sub_expr(m):
+        expr = m.group(1).strip()
+        if expr == "key":
+            return "{{key}}"
+        if expr == "page":
+            return "{{page}}"
+        val = engine.eval_js(expr, key=kw)
+        return "" if val is None else str(val)
+    return re.sub(r"\{\{(.*?)\}\}", sub_expr, out, flags=re.S)
+
+
 def _js_headers(engine, src, kw):
     """header含@js时执行取请求头。"""
     h = src.get("header") or ""
-    if isinstance(h, str) and ("@js" in h or "<js>" in h):
-        val = engine.eval_js(h, key=kw)
+    if isinstance(h, str) and ("@js" in h or "<js>" in h
+                               or "{{" in h):
+        if h.strip().startswith(("@js", "<js>")):
+            val = engine.eval_js(h, key=kw)
+        else:
+            val = _eval_template(engine, h, kw)
         if isinstance(val, dict):
             return {str(k): str(v) for k, v in val.items()}
         if isinstance(val, str) and val.strip().startswith("{"):
@@ -1141,7 +1350,9 @@ def _test_source_inner(src, timeout=15):
     header_raw = src.get("header") or ""
     needs_js = any("@js" in x or "<js>" in x for x in
                    (surl, book_list_rule,
-                    header_raw if isinstance(header_raw, str) else ""))
+                    header_raw if isinstance(header_raw, str) else "")) \
+        or bool(re.search(r"\{\{[^}]*(java\.|source\.|cookie\.)",
+                          surl))
     engine = None
     session = requests.Session() if HAS_REQUESTS else None
     if needs_js:
@@ -1162,18 +1373,27 @@ def _test_source_inner(src, timeout=15):
     for kw, desktop_retry in attempts:
         # 构建搜索请求（JS searchUrl先执行）
         surl_override = None
-        if engine is not None and ("@js" in surl or "<js>" in surl):
+        if engine is not None and ("@js" in surl or "<js>" in surl
+                                   or "{{" in surl):
             try:
-                val = engine.eval_js(surl, key=kw)
+                if surl.strip().startswith(("@js", "<js>")) and \
+                        "</js>" not in surl.strip()[:-6]:
+                    val = engine.eval_js(surl, key=kw)
+                elif "@js" in surl or "<js>" in surl or \
+                        re.search(r"\{\{[^}]*(java\.|source\.|"
+                                  r"cookie\.)", surl):
+                    val = _eval_template(engine, surl, kw)
+                else:
+                    val = None
             except Exception as e:
                 return "unknown", f"searchUrl JS执行失败: {e}"[:160], ms()
             if isinstance(val, dict):
                 surl_override = json.dumps(val, ensure_ascii=False)
             elif val:
                 surl_override = str(val)
-            else:
+            elif "@js" in surl or "<js>" in surl:
                 return "unknown", "searchUrl JS未返回地址", ms()
-            if "webView" in surl_override:
+            if surl_override and "webView" in surl_override:
                 return "unknown", "搜索需webView，无法自动判定", ms()
         req = build_search_request(src, kw, surl_override)
         if req is None:
@@ -1209,6 +1429,12 @@ def _test_source_inner(src, timeout=15):
                 break
             except Exception as e:
                 last = ("fail", f"请求失败: {type(e).__name__}", ms())
+                if _try == 0 and "Connection" in type(e).__name__:
+                    # http/https写反或站点换协议时互换再试
+                    url = ("http://" + url[8:]) if \
+                        url.startswith("https://") else \
+                        ("https://" + url[7:]) if \
+                        url.startswith("http://") else url
         if status is None:
             continue
         if status in (403, 429, 503):
@@ -1228,8 +1454,25 @@ def _test_source_inner(src, timeout=15):
         if engine is not None and ("@js" in book_list_rule
                                    or "<js>" in book_list_rule):
             try:
-                val = engine.eval_js(book_list_rule, result=text,
-                                     base_url=final, key=kw)
+                bl = book_list_rule.strip()
+                if bl.startswith(("@js", "<js>")):
+                    val = engine.eval_js(bl, result=text,
+                                         base_url=final, key=kw)
+                else:
+                    # 静态规则取列表后交给JS变换
+                    head, _, tail = bl.partition("<js>")
+                    if _is_json_rule(head):
+                        try:
+                            pre = jsonpath_list(json.loads(text),
+                                                head.split("##")[0])
+                        except Exception:
+                            pre = []
+                    else:
+                        pre = [re.sub(r"\s+", " ", n.text()).strip()
+                               for n in eval_elements(
+                                   parse_dom(text), head)]
+                    val = engine.eval_js("<js>" + tail, result=pre,
+                                         base_url=final, key=kw)
             except Exception as e:
                 return "unknown", f"bookList JS执行失败: {e}"[:160], ms()
             if isinstance(val, str):
@@ -1249,7 +1492,7 @@ def _test_source_inner(src, timeout=15):
                     (f"，首条《{name[:20]}》" if name else ""), ms()
             last = ("fail", "JS搜索无结果", ms())
             continue
-        if book_list_rule.strip().startswith("$"):
+        if _is_json_rule(book_list_rule):
             try:
                 data = json.loads(text)
                 items = jsonpath_list(data,
