@@ -1728,6 +1728,27 @@ def _item_field_rule(item, keywords, attr="text"):
     return ""
 
 
+
+def _name_url_rules(first, links):
+    """从列表项推导书名/详情地址规则，处理item本身是<a>的情况。"""
+    links = sorted(links, key=lambda a: len(a.text().strip()),
+                   reverse=True)
+    ml = links[0] if links else first
+    if first.tag == "a" and first.attrs.get("href"):
+        url_rule = "href"
+        # 书名在item内的li/span/div文本里
+        for cand in ("tag.li@text", "tag.span@text", "tag.div@text",
+                     "tag.p@text", "text"):
+            if eval_string(first, cand, ""):
+                return cand, url_rule, first
+        return "text", url_rule, first
+    if ml.classes():
+        return (f"class.{ml.classes()[0]}@text",
+                f"class.{ml.classes()[0]}@href", ml)
+    idx = links.index(ml)
+    return (f"tag.a.{idx}@text" if idx else "tag.a@text",
+            f"tag.a.{idx}@href" if idx else "tag.a@href", ml)
+
 def generate_source(site_url, keyword="我的", log=lambda s: None,
                     timeout=20, force_type=None):
     """自动分析网站生成书源。返回 (source_dict, report_lines)。"""
@@ -1784,7 +1805,28 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     # 搜索结果列表：重复结构里挑含关键词/链接文本最长的一组
     cands = _repeated_items(s_root)
     if not cands:
-        raise RuntimeError("搜索页未识别到书籍列表结构")
+        # 搜索要验证码时（如苹果CMS安全验证）：改用分类页推导列表规则，
+        # searchUrl保留表单地址，app内搜索可能需过验证
+        captcha = "安全验证" in s_html or "mac_verify" in s_html \
+            or "验证码" in s_html
+        fallback = None
+        for d in root.iter_all():
+            if d.tag == "a" and d.attrs.get("href") and \
+                    "/vod/type/" in d.attrs["href"]:
+                fallback = urljoin(final, d.attrs["href"])
+                break
+        if captcha and fallback:
+            log("搜索页需要验证码，改用分类页推导列表规则")
+            report.append("搜索需验证码：规则由分类页推导，"
+                          "app内搜索可能要过验证")
+            _st, s_html, s_final = fetch(fallback, charset=charset,
+                                         timeout=timeout)
+            s_root = parse_dom(s_html)
+            cands = _repeated_items(s_root)
+        if not cands:
+            raise RuntimeError(
+                "搜索页需要验证码且无分类页可推导规则"
+                if captcha else "搜索页未识别到书籍列表结构")
     def cand_score(c):
         node, tag, cls, items = c
         kw_hit = sum(1 for x in items if keyword in x.text())
@@ -1800,16 +1842,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     # 书名/链接：item内文本最长的链接
     links = [d for d in first.iter_all()
              if d.tag == "a" and d.attrs.get("href")]
-    links.sort(key=lambda a: len(a.text().strip()), reverse=True)
-    main_link = links[0]
-    if main_link.classes():
-        name_rule = f"class.{main_link.classes()[0]}@text"
-        url_rule = f"class.{main_link.classes()[0]}@href"
-    else:
-        # 用链接在item内的序号定位
-        idx = links.index(main_link)
-        name_rule = f"tag.a.{idx}@text" if idx else "tag.a@text"
-        url_rule = f"tag.a.{idx}@href" if idx else "tag.a@href"
+    name_rule, url_rule, main_link = _name_url_rules(first, links)
     book_url = urljoin(s_final, main_link.attrs["href"])
     search_rules = {
         "bookList": book_list, "name": name_rule, "author":
@@ -2037,10 +2070,27 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                         a.tag == "a" and a.attrs.get("href")
                         for a in x.iter_all()))
                     avg = sum(len(x.text()) for x in items) / len(items)
-                    return link_items * 10 + min(avg, 200) / 10
+                    detail = sum(1 for x in items if any(
+                        a.tag == "a" and "detail" in
+                        (a.attrs.get("href") or "")
+                        for a in x.iter_all()))
+                    return detail * 100 + link_items * 10 + \
+                        min(avg, 200) / 10
                 e_cands.sort(key=e_score, reverse=True)
                 node, tag, cls, items = e_cands[0]
                 if len(items) < 5:
+                    continue
+                # 排除导航菜单类页面：条目无详情链接且文本很短
+                detail_n = sum(1 for x in items if any(
+                    a.tag == "a" and any(k in (a.attrs.get("href")
+                                               or "") for k in
+                                         ("detail", "book", "read",
+                                          "chapter", "vod"))
+                    for a in x.iter_all()) or
+                    (x.tag == "a" and "detail" in
+                     (x.attrs.get("href") or "")))
+                avg_len = sum(len(x.text()) for x in items) / len(items)
+                if detail_n == 0 and avg_len < 25:
                     continue
                 entries.append({"title": title, "url": href})
                 if not explore_rules.get("bookList"):
@@ -2049,16 +2099,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                     first = items[0]
                     links = [a for a in first.iter_all()
                              if a.tag == "a" and a.attrs.get("href")]
-                    links.sort(key=lambda a: len(a.text().strip()),
-                               reverse=True)
-                    ml = links[0]
-                    if ml.classes():
-                        nr = f"class.{ml.classes()[0]}@text"
-                        ur = f"class.{ml.classes()[0]}@href"
-                    else:
-                        idx = links.index(ml)
-                        nr = f"tag.a.{idx}@text" if idx else "tag.a@text"
-                        ur = f"tag.a.{idx}@href" if idx else "tag.a@href"
+                    nr, ur, ml = _name_url_rules(first, links)
                     explore_rules = {
                         "bookList": bl, "name": nr,
                         "author": _item_field_rule(
@@ -4380,8 +4421,6 @@ class App:
                             "1.0", json.dumps([source],
                                               ensure_ascii=False,
                                               indent=2))
-                        for line in report:
-                            self.make_log.insert("end", line + "\n")
                         self.make_log.insert(
                             "end", "生成完成，可保存到书源库或导出JSON\n")
                         self.set_status(

@@ -34,21 +34,16 @@ jobs:
       - name: Package release zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force package/data | Out-Null
-          Copy-Item dist/SourceEditor.exe package/
-          Copy-Item README.md package/
-          if (Test-Path data/sources.json) {
-            Copy-Item data/sources.json package/data/
-          }
-          Compress-Archive -Path package/* `
+          # 只打包主程序，不带 data 目录和 README
+          Compress-Archive -Path dist/SourceEditor.exe `
             -DestinationPath SourceEditor-windows.zip -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: SourceEditor-windows
-          # 直接传目录内容，避免 zip 里再套一层 zip 解压两次
-          path: package/**
+          # 只传 exe 本身，避免 zip 里再套一层 zip 解压两次
+          path: dist/SourceEditor.exe
 
       - name: Publish to Release (tag only)
         if: startsWith(github.ref, 'refs/tags/')
