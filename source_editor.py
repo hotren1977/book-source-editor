@@ -234,7 +234,8 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
                                    allow_redirects=True, verify=False)
             if session is not None:
                 session.cookies.update(legacy.cookies)
-        raw, status, final = r.content, r.status_code, r.url
+        raw = r.content[:2 * 1024 * 1024]
+        status, final = r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
         data = body.encode("utf-8") if isinstance(body, str) else body
@@ -1443,8 +1444,15 @@ def _test_source_inner(src, timeout=15):
     if not kw0 or any(c in kw0 for c in "/{}$@"):
         kw0 = "我的"
     keywords = [kw0] if kw0 != "我的" else ["我的", "斗破苍穹"]
-    # 尝试序列：换关键词 -> 最后桌面UA+先访首页拿cookie再搜
-    attempts = [(k, False) for k in keywords] + [(keywords[-1], True)]
+    if src.get("bookSourceType") == 4:
+        # 视频源页面大/接口慢：单次尝试、超时封顶8秒
+        keywords = keywords[:1]
+        timeout = min(timeout, 8)
+        attempts = [(keywords[0], False)]
+    else:
+        # 尝试序列：换关键词 -> 最后桌面UA+先访首页拿cookie再搜
+        attempts = [(k, False) for k in keywords] + \
+            [(keywords[-1], True)]
     last = None
     for kw, desktop_retry in attempts:
         # 构建搜索请求（JS searchUrl先执行）
@@ -3071,9 +3079,8 @@ class SourcePanel(tk.Frame):
 
     def status_of(self, idx):
         # 状态只表示检验结果，重复单独看「是否重复」列
-        src = self.sources[idx]
-        st = self.app.status.get(src_key(src), {})
-        return st.get("status", "pending")
+        return self.app.status_of_src(self.sources[idx]).get(
+            "status", "pending")
 
     def badge_of(self, idx):
         st = self.status_of(idx)
@@ -3130,7 +3137,7 @@ class SourcePanel(tk.Frame):
             self.tree.delete(item)
         for i in self.visible:
             s = self.sources[i]
-            st = self.app.status.get(src_key(s), {})
+            st = self.app.status_of_src(s)
             self.tree.insert("", "end", iid=str(i), text="",
                              values=(
                                  s.get("bookSourceName") or "",
@@ -3208,7 +3215,7 @@ class SourcePanel(tk.Frame):
             w.writerow(["书源名称", "分组", "是否重复", "状态",
                         "检验说明", "响应ms", "书源URL"])
             for i, s in enumerate(self.sources):
-                st = self.app.status.get(src_key(s), {})
+                st = self.app.status_of_src(s)
                 w.writerow([s.get("bookSourceName") or "",
                             s.get("bookSourceGroup") or "",
                             "是" if self.is_dup(i) else "否",
@@ -3339,7 +3346,7 @@ class SourcePanel(tk.Frame):
     # ---------- 标题排序 ----------
     def _sort_val(self, i):
         s = self.sources[i]
-        st = self.app.status.get(src_key(s), {})
+        st = self.app.status_of_src(s)
         k = self.sort_key
         if k == "name":
             return (s.get("bookSourceName") or "").lower()
@@ -3954,6 +3961,18 @@ class App:
                 else filt
         panel.refresh()
 
+    def status_of_src(self, src):
+        st = self.status.get(src_key(src))
+        if st is not None:
+            return st
+        # 旧版本改名后key对不上：按URL回退匹配并迁移
+        prefix = norm_url(src.get("bookSourceUrl")) + "|"
+        for k in list(self.status):
+            if k.startswith(prefix):
+                self.status[src_key(src)] = self.status.pop(k)
+                return self.status[src_key(src)]
+        return {}
+
     def update_stats(self):
         if not hasattr(self, "stat_cards"):
             return
@@ -4465,7 +4484,13 @@ class App:
             if is_new:
                 panel.sources.append(out)
             else:
+                old_key = src_key(panel.sources[idx])
                 panel.sources[idx] = out
+                new_key = src_key(out)
+                if old_key != new_key and old_key in self.status:
+                    # 改名/改URL后校验结果跟随迁移
+                    self.status[new_key] = self.status.pop(old_key)
+                    save_json_file(STATUS_PATH, self.status)
             dlg.destroy()
             panel.after_change(
                 f"书源「{out.get('bookSourceName')}」已保存")
