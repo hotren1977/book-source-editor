@@ -2722,9 +2722,7 @@ class ChipRow(tk.Frame):
         if add:
             cv.bind("<Button-1>", lambda e: self.on_add and self.on_add())
         else:
-            cv.bind("<Button-1>", lambda e, v=g: self._chip_press(e, v))
-            cv.bind("<B1-Motion>", self._chip_motion)
-            cv.bind("<ButtonRelease-1>", self._chip_release)
+            cv.bind("<Button-1>", lambda e, v=g: self.pick(v))
             if g != "全部分组":
                 cv.bind("<Double-Button-1>",
                         lambda e, v=g: self.on_rename and self.on_rename(v))
@@ -2990,8 +2988,7 @@ class SourcePanel(tk.Frame):
             ttk.Spinbox(bar2, from_=3, to=60, width=5,
                         textvariable=app.timeout_var,
                         style="Dark.TSpinbox").pack(side="left")
-            app.label(bar2, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序 · "
-                      "点标题排序 · 拖到分组标签改分组",
+            app.label(bar2, "单击选中 · Ctrl多选 · Ctrl+A全选 · 双击编辑 · 点标题排序",
                       muted=True, size=9).pack(side="left", padx=8)
         if self.kind == "imp":
             filt = app.panel(self)
@@ -3014,8 +3011,7 @@ class SourcePanel(tk.Frame):
                                    lambda e: self.refresh())
             app.btn(row, "删除失效项", self.delete_failed).pack(
                 side="left", padx=10)
-            app.label(row, "单击选中 · Ctrl多选 · 双击编辑 · 拖拽排序 · "
-                      "点标题排序 · 拖到分组标签改分组",
+            app.label(row, "单击选中 · Ctrl多选 · Ctrl+A全选 · 双击编辑 · 点标题排序",
                       muted=True, size=9).pack(side="left", padx=8)
             self.chips_parent = filt
         else:
@@ -3030,12 +3026,13 @@ class SourcePanel(tk.Frame):
         cols = [("name", "书源名称"), ("group", "分组"),
                 ("type", "类型"), ("enabled", "启用"),
                 ("explore", "发现"), ("search", "搜索"),
-                ("status", "状态"), ("resp", "响应(ms)"),
+                ("dup", "是否重复"), ("status", "状态"),
+                ("resp", "响应(ms)"),
                 ("info", "检验说明"), ("url", "书源URL")]
         self.tree_wrap, self.tree = app.tree(
             self, cols,
             {"name": 200, "group": 140, "type": 70, "enabled": 55,
-             "explore": 55, "search": 55, "status": 90,
+             "explore": 55, "search": 55, "dup": 70, "status": 90,
              "resp": 90, "info": 260, "url": 360},
             settings_key=self.kind)
         for st, fg in (("ok", OK_FG), ("fail", FAIL_FG),
@@ -3045,14 +3042,21 @@ class SourcePanel(tk.Frame):
             self.tree.tag_configure(st, foreground=fg)
         self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
         self.tree.bind("<Double-1>", lambda e: self.edit_selected())
-        self._bind_tree_drag()
+        self.tree.bind("<Control-a>", self._select_all)
+        self.tree.bind("<Control-A>", self._select_all)
         for key, title in cols:
             self.tree.heading(key, text=title,
                               command=lambda k=key: self.sort_by(k))
         p = app.panel(self)
+        row = tk.Frame(p, bg=BG_PANEL)
+        row.pack(fill="x")
         self.progress = ttk.Progressbar(
-            p, mode="determinate", style="Dark.Horizontal.TProgressbar")
-        self.progress.pack(fill="x", pady=(2, 2))
+            row, mode="determinate",
+            style="Dark.Horizontal.TProgressbar")
+        self.progress.pack(side="left", fill="x", expand=True,
+                           pady=(2, 2))
+        self.progress_lbl = app.label(row, "0/0", muted=True, size=9)
+        self.progress_lbl.pack(side="left", padx=(8, 2))
 
     def _chips_host(self, bar2):
         # 书源库页签：chips 放在筛选面板下方单独一行
@@ -3060,12 +3064,14 @@ class SourcePanel(tk.Frame):
         return host
 
     # ---------- 状态/徽标 ----------
-    def status_of(self, idx):
-        src = self.sources[idx]
+    def is_dup(self, idx):
         if idx in self.app.dups_of(self.kind):
-            return "dup"
-        if self.kind == "imp" and idx in self.app.lib_dups:
-            return "libdup"
+            return True
+        return self.kind == "imp" and idx in self.app.lib_dups
+
+    def status_of(self, idx):
+        # 状态只表示检验结果，重复单独看「是否重复」列
+        src = self.sources[idx]
         st = self.app.status.get(src_key(src), {})
         return st.get("status", "pending")
 
@@ -3105,9 +3111,15 @@ class SourcePanel(tk.Frame):
             if self.stat_filter in FLAG_FIELDS:
                 if not flag_on(s, FLAG_FIELDS[self.stat_filter]):
                     continue
+            elif self.stat_filter in ("dup", "libdup"):
+                if not self.is_dup(i):
+                    continue
             elif self.stat_filter and st != self.stat_filter:
                 continue
-            if status_sel != "全部" and \
+            if status_sel == "重复":
+                if not self.is_dup(i):
+                    continue
+            elif status_sel != "全部" and \
                     STATUS_TEXT.get(st) != status_sel:
                 continue
             self.visible.append(i)
@@ -3130,6 +3142,7 @@ class SourcePanel(tk.Frame):
                                  else "否",
                                  "是" if flag_on(s, "enabledSearch")
                                  else "否",
+                                 "是" if self.is_dup(i) else "否",
                                  STATUS_TEXT.get(self.status_of(i), ""),
                                  st.get("ms", ""), st.get("info", ""),
                                  s.get("bookSourceUrl") or ""),
@@ -3192,12 +3205,13 @@ class SourcePanel(tk.Frame):
         import csv
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["书源名称", "分组", "状态", "检验说明",
-                        "响应ms", "书源URL"])
+            w.writerow(["书源名称", "分组", "是否重复", "状态",
+                        "检验说明", "响应ms", "书源URL"])
             for i, s in enumerate(self.sources):
                 st = self.app.status.get(src_key(s), {})
                 w.writerow([s.get("bookSourceName") or "",
                             s.get("bookSourceGroup") or "",
+                            "是" if self.is_dup(i) else "否",
                             STATUS_TEXT.get(self.status_of(i), ""),
                             st.get("info", ""), st.get("ms", ""),
                             s.get("bookSourceUrl") or ""])
@@ -3227,6 +3241,11 @@ class SourcePanel(tk.Frame):
         if self.kind == "lib":
             self.app.save_library()
         self.app.set_status("排序已更新")
+
+    def _select_all(self, e=None):
+        self.tree.selection_set(self.tree.get_children())
+        self.tree.focus_set()
+        return "break"
 
     def _bind_tree_drag(self):
         state = {}
@@ -3330,6 +3349,8 @@ class SourcePanel(tk.Frame):
             return s.get("bookSourceType", 0)
         if k in FLAG_FIELDS:
             return flag_on(s, FLAG_FIELDS[k])
+        if k == "dup":
+            return self.is_dup(i)
         if k == "status":
             return STATUS_TEXT.get(self.status_of(i), "")
         if k == "resp":
@@ -3345,6 +3366,7 @@ class SourcePanel(tk.Frame):
             self.sort_key, self.sort_rev = key, False
         titles = {"name": "书源名称", "group": "分组", "type": "类型",
                   "enabled": "启用", "explore": "发现", "search": "搜索",
+                  "dup": "是否重复",
                   "status": "状态", "resp": "响应(ms)",
                   "info": "检验说明", "url": "书源URL"}
         for k, t in titles.items():
@@ -3792,7 +3814,7 @@ class App:
             tv.column(key, width=col_w(key, widths[key]), stretch=False,
                       anchor="center" if key in
                       ("status", "type", "resp", "enabled",
-                       "explore", "search") else "w")
+                       "explore", "search", "dup") else "w")
         vsb = RoundedScrollbar(inner, orient="vertical",
                                command=tv.yview, bg=BG_PANEL)
         hsb = RoundedScrollbar(inner, orient="horizontal",
@@ -3954,6 +3976,10 @@ class App:
             st = panel.status_of(i)
             if st in counts:
                 counts[st] += 1
+            if panel.is_dup(i):
+                counts["dup"] += 1
+                if panel.kind == "imp":
+                    counts["libdup"] += 1
             for key, field in FLAG_FIELDS.items():
                 if flag_on(panel.sources[i], field):
                     counts[key] += 1
@@ -4018,6 +4044,7 @@ class App:
         self.testing = True
         self.stop_event.clear()
         panel.progress.configure(maximum=len(idxs), value=0)
+        panel.progress_lbl.configure(text=f"0/{len(idxs)}")
         self._test_panel = panel
         self._test_total = len(idxs)
         self._test_done = 0
@@ -4065,6 +4092,8 @@ class App:
                             {"status": st, "info": info, "ms": ms}
                     self._test_done += 1
                     panel.progress.configure(value=self._test_done)
+                    panel.progress_lbl.configure(
+                        text=f"{self._test_done}/{self._test_total}")
                     badge, fg = panel.badge_of(i) \
                         if i < len(panel.sources) else ("", MUTED)
                     if panel.tree.exists(str(i)):
