@@ -125,6 +125,15 @@ def norm_url(u):
     return u.rstrip("/").lower()
 
 
+def flag_on(src, field):
+    """启用类字段：缺省视为开启（enabledSearch等旧源可能没有）。"""
+    return src.get(field, True) is not False
+
+
+FLAG_FIELDS = {"enabled": "enabled", "explore": "enabledExplore",
+               "search": "enabledSearch"}
+
+
 def groups_of(src):
     g = src.get("bookSourceGroup") or ""
     parts = [x.strip() for x in re.split(r"[,;，；]", g) if x.strip()]
@@ -2700,12 +2709,14 @@ class SourcePanel(tk.Frame):
             on_merge=self.group_merge)
         self.chips.pack(fill="x", pady=(6, 0))
         cols = [("name", "书源名称"), ("group", "分组"),
-                ("type", "类型"), ("status", "状态"),
-                ("resp", "响应(ms)"), ("info", "检验说明"),
-                ("url", "书源URL")]
+                ("type", "类型"), ("enabled", "启用"),
+                ("explore", "发现"), ("search", "搜索"),
+                ("status", "状态"), ("resp", "响应(ms)"),
+                ("info", "检验说明"), ("url", "书源URL")]
         self.tree_wrap, self.tree = app.tree(
             self, cols,
-            {"name": 200, "group": 140, "type": 70, "status": 90,
+            {"name": 200, "group": 140, "type": 70, "enabled": 55,
+             "explore": 55, "search": 55, "status": 90,
              "resp": 90, "info": 260, "url": 360},
             settings_key=self.kind)
         for st, fg in (("ok", OK_FG), ("fail", FAIL_FG),
@@ -2772,7 +2783,10 @@ class SourcePanel(tk.Frame):
                     and kw not in (s.get("bookSourceGroup") or "").lower():
                 continue
             st = self.status_of(i)
-            if self.stat_filter and st != self.stat_filter:
+            if self.stat_filter in FLAG_FIELDS:
+                if not flag_on(s, FLAG_FIELDS[self.stat_filter]):
+                    continue
+            elif self.stat_filter and st != self.stat_filter:
                 continue
             if status_sel != "全部" and \
                     STATUS_TEXT.get(st) != status_sel:
@@ -2792,6 +2806,11 @@ class SourcePanel(tk.Frame):
                                  s.get("bookSourceGroup") or "未分组",
                                  TYPE_TEXT.get(
                                      s.get("bookSourceType", 0), "?"),
+                                 "是" if flag_on(s, "enabled") else "否",
+                                 "是" if flag_on(s, "enabledExplore")
+                                 else "否",
+                                 "是" if flag_on(s, "enabledSearch")
+                                 else "否",
                                  STATUS_TEXT.get(self.status_of(i), ""),
                                  st.get("ms", ""), st.get("info", ""),
                                  s.get("bookSourceUrl") or ""),
@@ -2969,6 +2988,8 @@ class SourcePanel(tk.Frame):
             return (s.get("bookSourceGroup") or "未分组").lower()
         if k == "type":
             return s.get("bookSourceType", 0)
+        if k in FLAG_FIELDS:
+            return flag_on(s, FLAG_FIELDS[k])
         if k == "status":
             return STATUS_TEXT.get(self.status_of(i), "")
         if k == "resp":
@@ -2983,6 +3004,7 @@ class SourcePanel(tk.Frame):
         else:
             self.sort_key, self.sort_rev = key, False
         titles = {"name": "书源名称", "group": "分组", "type": "类型",
+                  "enabled": "启用", "explore": "发现", "search": "搜索",
                   "status": "状态", "resp": "响应(ms)",
                   "info": "检验说明", "url": "书源URL"}
         for k, t in titles.items():
@@ -3429,7 +3451,8 @@ class App:
             tv.heading(key, text=title)
             tv.column(key, width=col_w(key, widths[key]), stretch=False,
                       anchor="center" if key in
-                      ("status", "type", "resp") else "w")
+                      ("status", "type", "resp", "enabled",
+                       "explore", "search") else "w")
         vsb = RoundedScrollbar(inner, orient="vertical",
                                command=tv.yview, bg=BG_PANEL)
         hsb = RoundedScrollbar(inner, orient="horizontal",
@@ -3537,6 +3560,9 @@ class App:
             specs = (("lib_total", "书源库总数", TEXT, None),)
         elif self.current_tab == "imp":
             specs = (("total", "导入总数", TEXT, None),
+                     ("enabled", "启用", OK_FG, "enabled"),
+                     ("explore", "发现", TESTING_FG, "explore"),
+                     ("search", "搜索", TESTING_FG, "search"),
                      ("ok", "有效", OK_FG, "ok"),
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
@@ -3544,6 +3570,9 @@ class App:
                      ("libdup", "与库重复", WARN_FG, "libdup"))
         else:
             specs = (("total", "书源总数", TEXT, None),
+                     ("enabled", "启用", OK_FG, "enabled"),
+                     ("explore", "发现", TESTING_FG, "explore"),
+                     ("search", "搜索", TESTING_FG, "search"),
                      ("ok", "有效", OK_FG, "ok"),
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
@@ -3571,11 +3600,15 @@ class App:
         panel = self.lib_panel if self.current_tab == "lib" \
             else self.imp_panel
         counts = {"total": len(panel.sources), "ok": 0, "fail": 0,
-                  "unknown": 0, "dup": 0, "libdup": 0}
+                  "unknown": 0, "dup": 0, "libdup": 0,
+                  "enabled": 0, "explore": 0, "search": 0}
         for i in range(len(panel.sources)):
             st = panel.status_of(i)
             if st in counts:
                 counts[st] += 1
+            for key, field in FLAG_FIELDS.items():
+                if flag_on(panel.sources[i], field):
+                    counts[key] += 1
         for key, card in self.stat_cards.items():
             card.config(text=str(counts.get(key, 0)))
             card.set_active(panel.stat_filter == key)
