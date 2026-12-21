@@ -49,6 +49,10 @@ APP_NAME = "阅读书源编辑器"
 BASE_DIR = os.path.dirname(os.path.abspath(
     sys.executable if getattr(sys, "frozen", False) else __file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+if not os.access(BASE_DIR, os.W_OK):
+    # 装到 /opt 等只读位置时（如UOS deb包），数据放用户目录
+    DATA_DIR = os.path.join(os.path.expanduser("~"), ".local",
+                            "share", "source-editor", "data")
 LIB_PATH = os.path.join(DATA_DIR, "sources.json")
 STATUS_PATH = os.path.join(DATA_DIR, "status.json")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
@@ -87,7 +91,8 @@ OK_FG = "#2ecc8f"
 FAIL_FG = "#ff6b6b"
 TESTING_FG = "#5aa9ff"
 WARN_FG = "#ffb84d"
-FONT = "Microsoft YaHei UI"
+FONT = "Microsoft YaHei UI" if sys.platform == "win32" \
+    else "Noto Sans CJK SC"
 
 
 def load_json_file(path, default):

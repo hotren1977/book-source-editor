@@ -1,0 +1,84 @@
+name: Build UOS (arm64)
+
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-uos-arm64:
+    # GitHub ARM64 runner；麒麟9000C 是 arm64
+    runs-on: ubuntu-24.04-arm
+    container:
+      # 用 Debian bullseye 构建，glibc 2.31，兼容 UOS 20
+      # （在 ubuntu-24.04 上直接打包 glibc 太新，UOS 上跑不起来）
+      image: debian:bullseye
+    steps:
+      - name: Install build deps
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip python3-tk \
+            python3-dev gcc git curl dpkg-dev
+          python3 --version
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Python deps
+        run: |
+          pip3 install --upgrade pip
+          # quickjs 没有 arm64 wheel，在 ARM 机器上源码编译
+          pip3 install requests pycryptodome quickjs pyinstaller
+
+      - name: Build with PyInstaller
+        run: >
+          pyinstaller --onefile --windowed --name SourceEditor
+          source_editor.py
+
+      - name: Package deb
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = "tag" ] || VERSION="0.1.0"
+          mkdir -p pkg/DEBIAN pkg/usr/bin \
+            pkg/usr/share/applications pkg/opt/source-editor
+          cp dist/SourceEditor pkg/opt/source-editor/
+          chmod +x pkg/opt/source-editor/SourceEditor
+          ln -s /opt/source-editor/SourceEditor pkg/usr/bin/source-editor
+          cat > pkg/DEBIAN/control <<CTRL
+          Package: source-editor
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: arm64
+          Maintainer: hotren
+          Description: 阅读书源编辑器（小说/漫画/视频书源管理与制作）
+          CTRL
+          cat > pkg/usr/share/applications/source-editor.desktop <<DESK
+          [Desktop Entry]
+          Name=阅读书源编辑器
+          Exec=/opt/source-editor/SourceEditor
+          Icon=accessories-text-editor
+          Type=Application
+          Categories=Utility;
+          Terminal=false
+          DESK
+          dpkg-deb --build pkg "source-editor_${VERSION}_arm64.deb"
+          ls -lh *.deb
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SourceEditor-uos-arm64
+          path: "*.deb"
+
+      - name: Publish to Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: "*.deb"
+          generate_release_notes: true
