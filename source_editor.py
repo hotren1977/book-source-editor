@@ -2258,33 +2258,67 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     try:
         nav, seen = [], set()
         skip_words = ("首页", "登录", "注册", "搜索", "书架", "收藏",
-                      "排行说明", "客户端", "下载", "充值", "会员")
-        for d in root.iter_all():
-            if d.tag != "a" or not d.attrs.get("href"):
-                continue
-            title = d.text().strip()
-            href = urljoin(final, d.attrs["href"])
-            if not (2 <= len(title) <= 8) or href in seen:
-                continue
-            if urlparse(href).netloc != urlparse(final).netloc:
-                continue
-            if any(k in title for k in skip_words):
-                continue
-            if href.rstrip("/") == final.rstrip("/"):
-                continue
-            seen.add(href)
-            score = 2 if any(k in href.lower() for k in (
-                "sort", "category", "rank", "list", "book",
-                "fenlei", "paihang", "wanben", "lianzai")) else 0
-            score += 2 if any(k in title for k in (
-                "分类", "排行", "完本", "连载", "玄幻", "都市",
-                "言情", "武侠", "仙侠", "科幻", "历史", "军事",
-                "游戏", "灵异", "女生", "男生", "全部", "书库")) \
-                else 0
-            nav.append((score, title, href))
+                      "排行说明", "客户端", "下载", "充值", "会员",
+                      "阅读史", "历史记录", "APP", "app", "下页",
+                      "上页", "末页", "首页页", "更多", "下一页",
+                      "上一页")
+        genre_words = ("分类", "排行", "完本", "全本", "连载", "玄幻",
+                       "奇幻", "都市", "言情", "武侠", "仙侠", "科幻",
+                       "历史", "军事", "游戏", "灵异", "女生", "男生",
+                       "全部", "书库", "穿越", "重生", "修真", "都市",
+                       "校园", "总裁", "耽美", "同人", "轻小说", "漫画",
+                       "视频", "电影", "电视剧", "动漫", "综艺", "纪录",
+                       "国产", "欧美", "日韩", "最新", "热门", "推荐",
+                       "精品", "精选", "更新", "新书", "完结")
+        href_words = ("sort", "category", "rank", "fenlei",
+                      "paihang", "wanben", "lianzai", "class/",
+                      "type/", "shuku", "book/", "list/", "vod/type",
+                      "channel", "genre", "tag/")
+
+        def collect_links(page_root, page_url):
+            for d in page_root.iter_all():
+                if d.tag != "a" or not d.attrs.get("href"):
+                    continue
+                title = re.sub(r"\s+", "", d.text().strip())
+                href = urljoin(page_url, d.attrs["href"])
+                if not (2 <= len(title) <= 12) or href in seen:
+                    continue
+                if urlparse(href).netloc != urlparse(final).netloc:
+                    continue
+                if any(k in title for k in skip_words):
+                    continue
+                if href.rstrip("/") == final.rstrip("/"):
+                    continue
+                if re.search(r"/(view|read|detail|book-\d|list/\d+"
+                             r"\.html)", href):
+                    continue  # 详情/正文链接不是分类
+                score = 0
+                if any(k in href.lower() for k in href_words):
+                    score += 2
+                if any(k in title for k in genre_words):
+                    score += 2
+                if score == 0:
+                    continue
+                seen.add(href)
+                nav.append((score, title, href))
+        collect_links(root, final)
+        # 二级展开：书库/分类总页里通常有全部子分类
+        hub = next((h for _s, t, h in sorted(nav, key=lambda x: -x[0])
+                    if any(k in t for k in ("书库", "分类", "全部",
+                                            "全本"))), None)
+        if hub:
+            try:
+                _st, hub_html, hub_final = fetch(
+                    hub, charset=charset, timeout=timeout)
+                collect_links(parse_dom(hub_html), hub_final)
+                log(f"发现页二级展开：{hub}")
+            except Exception:
+                pass
         nav.sort(key=lambda x: -x[0])
         entries = []
-        for _score, title, href in nav[:8]:
+        for _score, title, href in nav[:24]:
+            if len(entries) >= 20:
+                break
             try:
                 e_status, e_html, e_final = fetch(
                     href, charset=charset, timeout=timeout)
@@ -4941,27 +4975,38 @@ class App:
     # ---------- 单条编辑 ----------
     def _explore_editor(self, parent, val):
         """发现地址列表编辑：每行一个分类（名称+地址），可增删。
-        解析JSON数组/旧格式(名称::地址)；@js等无法解析时退回文本框。"""
+        解析JSON数组/旧格式(名称::地址，含无地址的分组标题行)；
+        @js/<js>等无法解析时退回文本框。条目里的 style 等额外字段
+        原样保留；列表在切换到发现页签时才构建（几百条分类时
+        打开编辑框不卡），未构建就保存时原值不动。"""
         entries, raw = [], None
         v = (val or "").strip() if isinstance(val, str) else val
         if isinstance(v, list):
-            entries = [(str(e.get("title", "")), str(e.get("url", "")))
-                       for e in v if isinstance(e, dict)]
+            if all(isinstance(e, dict) for e in v):
+                entries = copy.deepcopy(v)
+            else:
+                raw = json.dumps(v, ensure_ascii=False)
         elif v:
             try:
                 data = json.loads(v)
-                if isinstance(data, list):
-                    entries = [(str(e.get("title", "")),
-                                str(e.get("url", "")))
-                               for e in data if isinstance(e, dict)]
+                if isinstance(data, list) and all(
+                        isinstance(e, dict) for e in data):
+                    entries = data
                 else:
                     raw = v
             except Exception:
                 lines = [ln.strip() for ln in v.splitlines()
                          if ln.strip()]
-                if lines and all("::" in ln for ln in lines):
-                    entries = [tuple(ln.split("::", 1))
-                               for ln in lines]
+                if (lines and "<js>" not in v
+                        and not v.startswith("@js")
+                        and any("::" in ln for ln in lines)):
+                    for ln in lines:
+                        if "::" in ln:
+                            t, u = ln.split("::", 1)
+                            entries.append({"title": t.strip(),
+                                            "url": u.strip()})
+                        else:  # 分组标题行，如「分  类」
+                            entries.append({"title": ln, "url": ""})
                 else:
                     raw = v
         frame = tk.Frame(parent, bg=BG_PANEL)
@@ -4971,43 +5016,72 @@ class App:
                           height=6, insertbackground=TEXT)
             txt.pack(fill="x")
             txt.insert("1.0", raw)
-            frame._get_value = lambda: txt.get("1.0", "end").strip()
+            frame._get_value = lambda: (
+                val if txt.get("1.0", "end").strip() == raw
+                else txt.get("1.0", "end").strip())
+            frame._ensure_built = lambda: None
             return frame
-        rows_frame = tk.Frame(frame, bg=BG_PANEL)
-        rows_frame.pack(fill="x")
         rows = []
+        state = {"built": False}
+        hint = self.label(
+            frame, f"{len(entries)} 个分类，切换到发现页签时加载",
+            muted=True, size=9)
+        hint.pack(anchor="w", pady=4)
 
-        def add_row(title="", url=""):
-            r = tk.Frame(rows_frame, bg=BG_PANEL)
-            r.pack(fill="x", pady=2)
-            t_ent = self.entry(r, width=18)
-            t_ent.pack(side="left", padx=(0, 6))
-            if title:
-                t_ent.insert(0, title)
-            u_ent = self.entry(r, width=52)
-            u_ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
-            if url:
-                u_ent.insert(0, url)
-            pair = (t_ent, u_ent)
-            rows.append(pair)
-            RoundedButton(r, "删除",
-                          lambda: (rows.remove(pair), r.destroy()),
-                          font_size=9, padx=10, height=28,
-                          radius=8).pack(side="left")
-        for t, u in entries:
-            add_row(t, u)
-        if not entries:
-            add_row()
-        RoundedButton(frame, "+ 添加分类", lambda: add_row(),
-                      font_size=9, padx=12, height=28,
-                      radius=8).pack(anchor="w", pady=(4, 2))
+        def build():
+            if state["built"]:
+                return
+            state["built"] = True
+            hint.destroy()
+            rows_frame = tk.Frame(frame, bg=BG_PANEL)
+            rows_frame.pack(fill="x")
+
+            def add_row(orig=None):
+                orig = orig or {}
+                r = tk.Frame(rows_frame, bg=BG_PANEL)
+                r.pack(fill="x", pady=2)
+                t_ent = self.entry(r, width=18)
+                t_ent.pack(side="left", padx=(0, 6))
+                title = orig.get("title", orig.get("name", ""))
+                if title:
+                    t_ent.insert(0, str(title))
+                u_ent = self.entry(r, width=52)
+                u_ent.pack(side="left", fill="x", expand=True,
+                           padx=(0, 6))
+                if orig.get("url"):
+                    u_ent.insert(0, str(orig["url"]))
+                pair = (t_ent, u_ent, orig)
+                rows.append(pair)
+                RoundedButton(r, "删除",
+                              lambda: (rows.remove(pair), r.destroy()),
+                              font_size=9, padx=10, height=28,
+                              radius=8).pack(side="left")
+            for e in entries:
+                add_row(e)
+            if not entries:
+                add_row()
+            RoundedButton(frame, "+ 添加分类", lambda: add_row(),
+                          font_size=9, padx=12, height=28,
+                          radius=8).pack(anchor="w", pady=(4, 2))
 
         def get_value():
-            out = [{"title": t.get().strip(), "url": u.get().strip()}
-                   for t, u in rows
-                   if t.get().strip() or u.get().strip()]
+            if not state["built"]:
+                return copy.deepcopy(val) if val is not None else ""
+            out = []
+            for t, u, orig in rows:
+                # title 不 strip：分组标题常用全角空格排版
+                title, url = t.get(), u.get().strip()
+                if not title.strip() and not url and not orig:
+                    continue
+                entry = copy.deepcopy(orig)
+                key = ("name" if "name" in orig
+                       and "title" not in orig else "title")
+                entry[key] = title
+                entry["url"] = url
+                out.append(entry)
             return json.dumps(out, ensure_ascii=False) if out else ""
         frame._get_value = get_value
+        frame._ensure_built = build
         return frame
 
     def debug_dialog(self, src):
@@ -5102,6 +5176,11 @@ class App:
             for f in frames.values():
                 f.pack_forget()
             frames[name].pack(fill="both", expand=True)
+            for tab_name, fields in EDIT_FIELDS:
+                if tab_name == name:
+                    for _label, path, kind in fields:
+                        if kind == "explore" and path in widgets:
+                            widgets[path][1]._ensure_built()
             for k, b in tab_btns.items():
                 b.set_primary(k == name)
         for tab_name, fields in EDIT_FIELDS + [("JSON", [])]:
