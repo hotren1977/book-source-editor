@@ -4359,8 +4359,8 @@ class App:
                      ("libdup", "与库重复", WARN_FG, "libdup"),
                      ("type0", "小说", TEXT, "type0"),
                      ("type2", "漫画", TEXT, "type2"),
-                     ("type1", "听书", TEXT, "type1"),
                      ("type4", "视频", TEXT, "type4"),
+                     ("type1", "听书", TEXT, "type1"),
                      ("type3", "文件", TEXT, "type3"))
         else:
             specs = (("total", "书源总数", TEXT, "__all__"),
@@ -4373,8 +4373,8 @@ class App:
                      ("dup", "重复", WARN_FG, "dup"),
                      ("type0", "小说", TEXT, "type0"),
                      ("type2", "漫画", TEXT, "type2"),
-                     ("type1", "听书", TEXT, "type1"),
                      ("type4", "视频", TEXT, "type4"),
+                     ("type1", "听书", TEXT, "type1"),
                      ("type3", "文件", TEXT, "type3"))
         for key, title, fg, filt in specs:
             cmd = (lambda f=filt: self._stat_click(f)) if filt else None
