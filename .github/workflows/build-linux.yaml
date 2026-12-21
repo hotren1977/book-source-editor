@@ -41,7 +41,7 @@ jobs:
             --hidden-import quickjs \
             --collect-submodules Crypto \
             --distpath dist \
-            main.py
+            source_editor.py
           #
           # 关键参数说明：
           # --hidden-import quickjs      确保 quickjs 的 C 扩展被正确收进产物
