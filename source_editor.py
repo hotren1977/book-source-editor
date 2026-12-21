@@ -1734,6 +1734,126 @@ def _item_field_rule(item, keywords, attr="text"):
 
 
 
+
+def debug_source(src, keyword="我的", log=print, timeout=20):
+    """本地调试源：搜索→详情→目录→正文 全链路，逐步输出结果。
+    规则含JS时用QuickJS引擎执行搜索（同有效性检验）。"""
+    name = src.get("bookSourceName") or ""
+    log(f"=== 调试书源：{name} ===")
+    log(f"书源URL：{src.get('bookSourceUrl')}")
+    # 1 搜索
+    log(f"\n[搜索] 关键词：{keyword}")
+    st, info, ms = test_source(
+        {**src, "ruleSearch": {**(src.get("ruleSearch") or {}),
+                               "checkKeyWord": keyword}}, timeout)
+    log(f"搜索结果：{info}（{ms}ms）")
+    book_url = ""
+    req = build_search_request(src, keyword)
+    if req:
+        method, url, body, charset, headers = req
+        log(f"搜索请求：{method} {url}")
+        try:
+            status, html, final = fetch(url, method, body, headers,
+                                        charset, timeout)
+            log(f"HTTP {status}，页面 {len(html)} 字符")
+            root = parse_dom(html)
+            rs = src.get("ruleSearch") or {}
+            items = eval_elements(root, rs.get("bookList") or "")
+            log(f"bookList 取到 {len(items)} 条")
+            for it in items[:5]:
+                log("  《%s》 %s" % (
+                    eval_string(it, rs.get("name") or "", final)[:40],
+                    eval_string(it, rs.get("bookUrl") or "",
+                                final)[:80]))
+            if items:
+                book_url = eval_string(items[0],
+                                       rs.get("bookUrl") or "", final)
+        except Exception as e:
+            log(f"搜索请求失败：{type(e).__name__} {e}")
+    else:
+        log("搜索含JS/webView，已用JS引擎检验（见上）")
+    # 2 发现
+    try:
+        entries = json.loads(src.get("exploreUrl") or "[]")
+    except Exception:
+        entries = []
+    if entries:
+        log(f"\n[发现] {len(entries)} 个分类入口，测第一个："
+            f"{entries[0].get('title')}")
+        try:
+            status, html, final = fetch(entries[0]["url"],
+                                        timeout=timeout)
+            root = parse_dom(html)
+            re_ = src.get("ruleExplore") or {}
+            items = eval_elements(root, re_.get("bookList") or "")
+            log(f"HTTP {status}，bookList 取到 {len(items)} 条")
+            if items:
+                log("  首条《%s》" % eval_string(
+                    items[0], re_.get("name") or "", final)[:40])
+                if not book_url:
+                    book_url = eval_string(
+                        items[0], re_.get("bookUrl") or "", final)
+        except Exception as e:
+            log(f"发现请求失败：{type(e).__name__} {e}")
+    if not book_url:
+        log("\n未取到详情地址，调试结束")
+        return
+    # 3 详情+目录
+    log(f"\n[详情] {book_url}")
+    try:
+        status, html, final = fetch(book_url, timeout=timeout)
+        root = parse_dom(html)
+        ri = src.get("ruleBookInfo") or {}
+        for f in ("name", "author", "kind", "lastChapter"):
+            if ri.get(f):
+                log(f"  {f}：{eval_string(root, ri[f], final)[:60]}")
+        toc_url = eval_string(root, ri["tocUrl"], final) \
+            if ri.get("tocUrl") else ""
+        if toc_url and toc_url != final:
+            log(f"[目录页] {toc_url}")
+            status, html, final = fetch(toc_url, timeout=timeout)
+            root = parse_dom(html)
+        rt = src.get("ruleToc") or {}
+        toc = eval_elements(root, rt.get("chapterList") or "")
+        log(f"[目录] chapterList 取到 {len(toc)} 条")
+        chap_url = ""
+        for it in toc[:5]:
+            log("  %s %s" % (
+                eval_string(it, rt.get("chapterName") or "",
+                            final)[:40],
+                eval_string(it, rt.get("chapterUrl") or "",
+                            final)[:80]))
+        if toc:
+            # 视频取第一条，小说/漫画取第一章
+            chap_url = eval_string(toc[0],
+                                   rt.get("chapterUrl") or "", final)
+    except Exception as e:
+        log(f"详情/目录失败：{type(e).__name__} {e}")
+        return
+    if not chap_url:
+        log("\n未取到章节地址，调试结束")
+        return
+    # 4 正文
+    log(f"\n[正文] {chap_url}")
+    try:
+        status, html, final = fetch(chap_url, timeout=timeout)
+        log(f"HTTP {status}，页面 {len(html)} 字符")
+        rc = src.get("ruleContent") or {}
+        rule = rc.get("content") or ""
+        if "<js>" in rule or "@js" in rule:
+            m = re.findall(r"https?://[^\s\"'<>\\]+\.m3u8"
+                           r"[^\s\"'<>\\]*",
+                           html.replace("\\/", "/"))
+            log(f"正文规则含JS，页面m3u8候选 {len(m)} 个"
+                + (f"：{m[0][:100]}" if m else ""))
+        else:
+            txt = eval_string(parse_dom(html), rule, final)
+            log(f"content 取到 {len(txt)} 字：{txt[:200]}")
+    except Exception as e:
+        log(f"正文失败：{type(e).__name__} {e}")
+    log("\n=== 调试完成 ===")
+
+
 def _name_url_rules(first, links):
     """从列表项推导书名/详情地址规则，处理item本身是<a>的情况。"""
     links = sorted(links, key=lambda a: len(a.text().strip()),
@@ -3391,6 +3511,8 @@ class SourcePanel(tk.Frame):
             self.tree.tag_configure(st, foreground=fg)
         self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
         self.tree.bind("<Double-1>", lambda e: self.edit_selected())
+        self.tree.bind("<Button-1>", self._tree_click)
+        self.tree.bind("<Button-3>", self._tree_menu)
         self.tree.bind("<Control-a>", self._select_all)
         self.tree.bind("<Control-A>", self._select_all)
         for key, title in cols:
@@ -3597,6 +3719,38 @@ class SourcePanel(tk.Frame):
         if self.kind == "lib":
             self.app.save_library()
         self.app.set_status("排序已更新")
+
+    def _tree_click(self, e):
+        # 点击书源URL列在浏览器打开
+        if self.tree.identify_column(e.x) == "#11":
+            iid = self.tree.identify_row(e.y)
+            if iid:
+                url = self.tree.item(iid, "values")[10]
+                if url:
+                    import webbrowser
+                    webbrowser.open(url.split("#")[0])
+
+    def _tree_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        idx = self.visible[int(iid)]
+        src = self.sources[idx]
+        menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
+                       activebackground=SEL_BG, activeforeground=TEXT)
+        menu.add_command(
+            label="在浏览器打开书源网址",
+            command=lambda: __import__("webbrowser").open(
+                (src.get("bookSourceUrl") or "").split("#")[0]))
+        menu.add_command(label="编辑书源",
+                         command=lambda: self.edit_selected())
+        menu.add_command(label="调试源",
+                         command=lambda: self.app.debug_dialog(src))
+        menu.add_command(label="检验选中",
+                         command=lambda: self.start_test(True))
+        menu.tk_popup(e.x_root, e.y_root)
 
     def _select_all(self, e=None):
         self.tree.selection_set(self.tree.get_children())
@@ -4588,6 +4742,13 @@ class App:
                         panel.after_change(
                             f"已导入 {len(items)} 个书源"
                             f"（列表共 {len(panel.sources)} 个）")
+                elif kind == "debug_log":
+                    _, txt, line = msg
+                    try:
+                        txt.insert("end", line + "\n")
+                        txt.see("end")
+                    except Exception:
+                        pass
                 elif kind == "make_log":
                     self.make_log.insert("end", msg[1] + "\n")
                     self.make_log.see("end")
@@ -4849,6 +5010,46 @@ class App:
         frame._get_value = get_value
         return frame
 
+    def debug_dialog(self, src):
+        dlg = tk.Toplevel(self.root)
+        apply_dark_titlebar(dlg)
+        dlg.title(f"调试源 - {src.get('bookSourceName', '')}")
+        dlg.geometry("820x640")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        bar = tk.Frame(dlg, bg=BG)
+        bar.pack(fill="x", padx=14, pady=10)
+        self.label(bar, "搜索关键词", bold=True).pack(side="left")
+        kw = self.entry(bar, width=20)
+        kw.pack(side="left", padx=6)
+        kw.insert(0, (src.get("ruleSearch") or {}).get(
+            "checkKeyWord") or "我的")
+        box = self.rounded_box(dlg, expand=True)
+        txt = tk.Text(box, bg=BG_INPUT, fg=TEXT, font=(FONT, 10),
+                      relief="flat", wrap="word",
+                      insertbackground=TEXT)
+        txt.pack(fill="both", expand=True, pady=6)
+
+        def run():
+            txt.delete("1.0", "end")
+            keyword = kw.get().strip() or "我的"
+            def log(line):
+                self.result_q.put(("debug_log", txt, line))
+            def work():
+                try:
+                    debug_source(copy.deepcopy(src), keyword, log=log)
+                except Exception as e:
+                    log(f"调试失败：{type(e).__name__} {e}")
+            threading.Thread(target=work, daemon=True).start()
+        RoundedButton(bar, "开始调试", run, primary=True).pack(
+            side="left", padx=6)
+        self.help_btn(bar, "调试源",
+                      "本地全链路调试：搜索→发现→详情→目录→正文，"
+                      "逐步输出每步取到的数据，和阅读里调试源"
+                      "效果一致，不需要手机开Web服务。规则含JS时"
+                      "用内置QuickJS引擎执行。").pack(side="left")
+        run()
+
     def show_help(self, title, text):
         dlg = tk.Toplevel(self.root)
         apply_dark_titlebar(dlg)
@@ -5087,6 +5288,9 @@ class App:
             panel.after_change(
                 f"书源「{out.get('bookSourceName')}」已保存")
 
+        RoundedButton(bot, "调试源",
+                      lambda: self.debug_dialog(collect())).pack(
+            side="right", padx=4)
         RoundedButton(bot, "应用JSON", apply_json).pack(side="right",
                                                         padx=4)
         RoundedButton(bot, "取消", dlg.destroy).pack(side="right",
