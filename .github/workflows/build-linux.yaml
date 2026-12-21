@@ -1,0 +1,80 @@
+name: Build Linux arm64 .deb (with quickjs)
+
+on:
+  push:
+    branches: [ main, master ]
+  release:
+    types: [ published ]
+
+jobs:
+  build-arm64-deb:
+    runs-on: ubuntu-24.04-arm   # 原生 arm64 运行器，公共仓库免费
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'   # 建议使用 3.10–3.12，quickjs 的 wheel 覆盖较好
+
+      - name: Install build tools for quickjs (source build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3-dev
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          # 如果你的项目有 requirements.txt，用下一行替代手动安装：
+          # pip install -r requirements.txt
+          pip install requests pycryptodome quickjs pyinstaller
+          #
+          # ⚠️ 如果可以切换到 python-quickjs-ng，改为：
+          # pip install requests pycryptodome python-quickjs-ng pyinstaller
+          #
+
+      - name: Build executable with PyInstaller
+        run: |
+          pyinstaller --onefile \
+            --name book-source-editor \
+            --hidden-import quickjs \
+            --collect-submodules Crypto \
+            --distpath dist \
+            main.py
+          #
+          # 关键参数说明：
+          # --hidden-import quickjs      确保 quickjs 的 C 扩展被正确收进产物
+          # --collect-submodules Crypto   pycryptodome 的 Crypto 子模块常有隐藏导入问题[reference:6]
+          # 如果你的入口脚本不是 main.py，请替换
+          #
+
+      - name: Prepare and build .deb package
+        run: |
+          set -e
+          APP_NAME="book-source-editor"
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          ARCH="arm64"
+
+          mkdir -p deb_pkg/DEBIAN
+          mkdir -p deb_pkg/usr/local/bin
+          cp dist/$APP_NAME deb_pkg/usr/local/bin/$APP_NAME
+          chmod +x deb_pkg/usr/local/bin/$APP_NAME
+
+          cat > deb_pkg/DEBIAN/control <<EOF
+          Package: $APP_NAME
+          Version: $VERSION
+          Section: utils
+          Architecture: $ARCH
+          Maintainer: Your Name <you@example.com>
+          Description: Book Source Editor (Linux arm64)
+          EOF
+
+          dpkg-deb --build --root-owner-group deb_pkg \
+            ${APP_NAME}_${VERSION}_${ARCH}.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-linux-arm64
+          path: "*.deb"
