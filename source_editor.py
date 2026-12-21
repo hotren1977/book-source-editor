@@ -1793,17 +1793,32 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         if charset:
             opt["charset"] = charset
         search_url = action + "," + json.dumps(opt, ensure_ascii=False)
-        s_status, s_html, s_final = fetch(
-            action, "POST", urlencode(params), 
-            {"Content-Type": "application/x-www-form-urlencoded"},
-            charset, timeout)
+        req = (action, "POST", urlencode(params),
+               {"Content-Type": "application/x-www-form-urlencoded"})
     else:
         q = urlencode({**hidden, key_name: "{{key}}"}, safe="{}")
         sep = "&" if "?" in action else "?"
         search_url = action + sep + q
+        req = (action + sep + urlencode(params),)
+    try:
         s_status, s_html, s_final = fetch(
-            action + sep + urlencode(params), charset=charset,
-            timeout=timeout)
+            *req, charset=charset, timeout=timeout)
+    except Exception as e:
+        # 搜索接口超时/挂起：改用分类页推导（同验证码兜底）
+        log(f"搜索请求失败（{type(e).__name__}），改用分类页推导")
+        report.append("搜索接口无响应：规则由分类页推导")
+        s_status, s_html, s_final = 200, "", final
+        for d in root.iter_all():
+            href = d.attrs.get("href") or ""
+            if d.tag == "a" and any(k in href for k in
+                                    ("/class/", "/sort", "/category",
+                                     "/vod/type/")):
+                s_status, s_html, s_final = fetch(
+                    urljoin(final, href), charset=charset,
+                    timeout=timeout)
+                break
+        if not s_html:
+            raise
     if s_status >= 400:
         raise RuntimeError(f"搜索请求 HTTP {s_status}")
     s_root = parse_dom(s_html)
@@ -1885,12 +1900,16 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     }
     # 目录链接或本页章节
     toc_url, toc_rule = "", ""
-    for d in d_root.iter_all():
-        if d.tag == "a" and d.attrs.get("href") and \
-                any(k in d.text() for k in ("完整目录", "查看目录",
-                                            "开始阅读", "章节目录")):
-            toc_url = urljoin(d_final, d.attrs["href"])
-            toc_rule = f"text.{d.text().strip()[:10]}@href"
+    # 目录链接优先于开始阅读（开始阅读是正文页，不是目录）
+    for want in ("章节目录", "完整目录", "查看目录", "更多章节",
+                 "目录", "开始阅读"):
+        for d in d_root.iter_all():
+            if d.tag == "a" and d.attrs.get("href") and \
+                    want in d.text():
+                toc_url = urljoin(d_final, d.attrs["href"])
+                toc_rule = f"text.{d.text().strip()[:10]}@href"
+                break
+        if toc_url:
             break
     chapter_links = [d for d in d_root.iter_all()
                      if d.tag == "a" and re.search(
@@ -1913,6 +1932,20 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                                                x.text()))
         if hits >= 5 and (best_toc is None or hits > best_toc[0]):
             best_toc = (hits, node, tag, cls, lst)
+    if best_toc is None:
+        # 章节名不是第X章格式（如【书名】1-3）：按章节链接特征识别，
+        # 取最后一个组（最新章节组在前、完整列表在后）
+        for node, tag, cls, lst in _repeated_items(t_root, min_count=3):
+            hrefs = []
+            for x in lst:
+                a_ = next((d for d in x.iter_all()
+                           if d.tag == "a" and d.attrs.get("href")),
+                          None)
+                hrefs.append(a_.attrs["href"] if a_ else "")
+            view_n = sum(1 for h in hrefs if re.search(
+                r"/(view|read|chapter)/|read-|chapter", h))
+            if view_n >= 3 and len(set(hrefs)) == len(hrefs):
+                best_toc = (view_n, node, tag, cls, lst)
     first_chapter_url = ""
     if best_toc:
         hits, node, tag, cls, lst = best_toc
@@ -1924,12 +1957,83 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
             if a and re.search(r"第.{1,8}[章节回卷话]", a.text()):
                 first_chapter_url = urljoin(t_final, a.attrs["href"])
                 break
-        # 章节顺序检测
+        if not first_chapter_url and lst:
+            a = next((d for d in lst[0].iter_all()
+                      if d.tag == "a" and d.attrs.get("href")), None)
+            if a:
+                first_chapter_url = urljoin(t_final, a.attrs["href"])
+        # 同class容器多个（最新章节+完整列表）时用祖先class+序号定位
+        v_all0 = eval_elements(t_root, chapter_list)
+        if len(v_all0) > len(lst):
+            anc = node.parent
+            while anc is not None and not anc.classes():
+                anc = anc.parent
+            if anc is not None:
+                anc_cls = anc.classes()[-1]
+                same = [d for d in t_root.iter_all()
+                        if anc_cls in d.classes()]
+                if anc in same and len(same) > 1:
+                    refined = (f"class.{anc_cls}.{same.index(anc)}@"
+                               + chapter_list)
+                    if len(eval_elements(t_root, refined)) == len(lst):
+                        chapter_list = refined
+        # 空条目过滤：混入无章节名的li时用:has收窄
+        v_all = eval_elements(t_root, chapter_list)
+        empty_n = sum(1 for x in v_all if not re.search(
+            r"第.{1,8}[章节回卷话]", x.text()))
+        if empty_n:
+            cont = _rule_for(node, t_root)
+            cont_cls = cont.split("class.")[-1] if "class." in cont \
+                else ""
+            if cont_cls:
+                # 章节链接共同特征（如 read-）收窄，排除空条目
+                hrefs = []
+                for x in lst:
+                    if re.search(r"第.{1,8}[章节回卷话]", x.text()):
+                        a_ = next((d for d in x.iter_all()
+                                   if d.tag == "a" and
+                                   d.attrs.get("href")), None)
+                        if a_:
+                            hrefs.append(a_.attrs["href"])
+                pat = ""
+                if hrefs:
+                    import os.path as _op
+                    common = _op.commonprefix(hrefs)
+                    pat = re.sub(r"\d+$", "",
+                                 common.rsplit("/", 1)[-1])[:12]
+                refined = (f'@css:.{cont_cls} {tag}:has(a[href*="{pat}"])'
+                           if pat else
+                           f"@css:.{cont_cls} {tag}:has(a)")
+                v_ref = eval_elements(t_root, refined)
+                v_old = eval_elements(t_root, chapter_list)
+                if 0 < len(v_ref) < len(v_old):
+                    chapter_list = refined
+        # 章节顺序检测（阿拉伯数字+中文数字）
+        cn = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+        def cn_num(t):
+            if t.isdigit():
+                return int(t)
+            total, cur = 0, 0
+            for ch in t:
+                if ch in cn:
+                    cur = cn[ch]
+                elif ch == "十":
+                    total += (cur or 1) * 10
+                    cur = 0
+                elif ch == "百":
+                    total += (cur or 1) * 100
+                    cur = 0
+                elif ch == "千":
+                    total += (cur or 1) * 1000
+                    cur = 0
+            return total + cur
         nums = []
         for x in lst:
-            m = re.search(r"第(\d+)[章节]", x.text())
+            m = re.search(r"第([0-9零一二三四五六七八九十百千]+)"
+                          r"[章节回卷话]", x.text())
             if m:
-                nums.append(int(m.group(1)))
+                nums.append(cn_num(m.group(1)))
         if len(nums) >= 2 and nums[0] > nums[-1]:
             chapter_list = "-" + chapter_list
             report.append("目录为倒序，已加 - 前缀")
@@ -3820,6 +3924,79 @@ class SourcePanel(tk.Frame):
 
 # ---------------- 编辑对话框字段配置 ----------------
 # (页签, [(标签, 路径, 类型)]) 类型: entry/text/check/type/group
+
+FIELD_HELP = {
+    "bookSourceName": "书源显示名称，必填。同站多版本可用不同名称区分。",
+    "bookSourceUrl": "书源唯一标识，通常是站点首页地址，必填。同站多源可在后面加 #标记 区分（如 https://a.com#1），#后不发给服务器。",
+    "bookSourceGroup": "分组名，多个分组用逗号分隔，如：通常书源,快速书源。",
+    "bookSourceType": "0小说 1听书 2漫画 3文件 4视频。自制只做小说/漫画/视频。",
+    "bookSourceComment": "注释说明，不参与解析。",
+    "header": "请求头，JSON格式，如 {\"User-Agent\": \"...\"}。可写 <js>...</js> 动态生成。",
+    "loginUrl": "登录页面地址，需要登录的站点填写。",
+    "loginUi": "自定义登录界面配置（JSON数组），定义账号密码输入框。",
+    "loginCheckJs": "登录状态检测JS，返回true表示已登录。",
+    "jsLib": "JS库：JSON对象 {\"库名\": \"js文件URL\"} 或直接写JS代码，规则里的JS可调用其中函数。",
+    "variableComment": "变量说明，提示用户该源需要填写的变量。",
+    "concurrentRate": "并发率，如 1000 表示每秒1次，0不限。防反爬时调小。",
+    "enabled": "是否启用该书源。",
+    "enabledExplore": "是否启用发现页。",
+    "enabledCookieJar": "是否保存并复用Cookie（登录态）。",
+    "customButton": "是否启用自定义按钮（需配合JS）。",
+    "eventListener": "是否启用事件监听。",
+    "searchUrl": "搜索地址，{{key}}是关键词、{{page}}是页码。POST写法：地址,{\"method\":\"POST\",\"body\":\"wd={{key}}\"}。GBK站加 \"charset\":\"gbk\"。",
+    "exploreUrl": "发现地址：JSON数组 [{\"title\":\"分类名\",\"url\":\"地址\"}]，地址里可用{{page}}翻页；也可写@js:动态生成。",
+    "exploreScreen": "发现页筛选配置（JSON），定义分类筛选选项。",
+    "bookUrlPattern": "详情页URL正则，匹配时直接按详情页解析。",
+    "coverDecodeJs": "封面图片解密JS，result是图片字节。",
+    "homepageModules": "主页模块配置JSON（阅读MD3扩展）。",
+    "ruleReview": "段评规则JSON（阅读MD3扩展）。",
+}
+# 各规则组通用字段说明（按字段名后缀匹配）
+RULE_HELP = {
+    "bookList": "书籍列表规则：定位每个书籍条目。Default写法 class.类名@tag.li；CSS写法 @css:.list li；JSON写法 $.data[*]。条目内其他字段相对条目取。",
+    "name": "书名规则，相对列表条目/详情页。例 class.title@text、tag.a@text、$.name。##正则##替换 可净化。",
+    "author": "作者规则。例 class.author@text##作者[:：]##（去掉作者前缀）。",
+    "intro": "简介规则。例 class.intro@text。",
+    "kind": "分类规则。例 class.kind@text。",
+    "lastChapter": "最新章节规则。例 class.last@text。",
+    "coverUrl": "封面图地址规则。例 tag.img@src，懒加载图用 @data-src/@data-original。",
+    "bookUrl": "详情页地址规则。例 class.title@href；条目本身是链接时写 href。",
+    "wordCount": "字数规则。例 class.wordcount@text。",
+    "checkKeyWord": "校验关键字：有效性检验时用这个词搜索，留空用默认词。",
+    "tocUrl": "目录页地址规则：详情页和目录页分离时填，例 text.章节目录@href；目录就在详情页时留空。",
+    "init": "详情页初始化JS，解析前执行，可设置变量。",
+    "downloadUrls": "下载地址规则（文件类书源）。",
+    "canReName": "是否允许改名，返回true/false的规则。",
+    "chapterList": "章节列表规则。例 class.list@tag.li；倒序目录前面加 - 反转，如 -class.list@tag.li。",
+    "chapterName": "章节名规则，相对章节条目。例 tag.a@text。",
+    "chapterUrl": "章节地址规则。例 tag.a@href。",
+    "nextTocUrl": "下一页目录地址规则，目录分页时填。例 text.下一页@href。",
+    "updateTime": "章节更新时间规则。",
+    "isVip": "VIP章节判断规则，返回true表示VIP章。",
+    "isVolume": "卷名判断规则，返回true表示该条是卷标题。",
+    "isPay": "付费章节判断规则。",
+    "preUpdateJs": "目录更新前执行的JS。",
+    "formatJs": "章节名格式化JS，result是章节名。",
+    "content": "正文规则。小说例 class.content@text；漫画取图片 class.reader@tag.img@data-src；视频用<js>提取m3u8直链。",
+    "nextContentUrl": "正文下一页地址规则。例 text.下一页@href。",
+    "replaceRegex": "正文净化替换：正则##替换内容，多条用###分隔，或写JS。",
+    "imageStyle": "漫画图片样式：FULL全宽等。",
+    "title": "正文章节标题规则。",
+    "subContent": "副正文规则（阅读MD3扩展）。",
+    "callBackJs": "正文加载后回调JS。",
+    "payAction": "付费购买动作JS。",
+    "webJs": "WebView里执行的JS（webView正文时）。",
+    "sourceRegex": "资源嗅探正则，匹配音视频直链。",
+    "imageDecode": "漫画图片解密规则/JS。",
+}
+
+
+def field_help(path):
+    if path in FIELD_HELP:
+        return FIELD_HELP[path]
+    return RULE_HELP.get(path.rsplit(".", 1)[-1],
+                         "阅读3.0书源字段，规则语法：Default(class./tag./id./text.)、@css:、$.JSONPath、@xpath:、@js:/<js>、##净化##。")
+
 EDIT_FIELDS = [
     ("基础", [
         ("书源名称", "bookSourceName", "entry"),
@@ -4460,6 +4637,18 @@ class App:
         self.make_group.insert(0, "自制书源")
         self.make_btn = self.btn(bar, "开始生成", self.start_make, True)
         self.make_btn.pack(side="left", padx=8)
+        self.btn(bar, "编辑书源", self.edit_generated).pack(
+            side="left", padx=4)
+        self.help_btn(
+            bar, "书源制作",
+            "输入小说/漫画/视频站首页网址，自动分析搜索表单→搜索结果"
+            "→详情→目录→正文→发现页，逐站推导规则并自验证。\n\n"
+            "类型可选自动识别/小说/漫画/视频。生成后可点「编辑书源」"
+            "用和书源库一样的表单界面手动改规则（每个字段旁有？"
+            "说明），也可直接改右侧JSON。\n\n"
+            "搜索需验证码或接口无响应时，改用分类页推导规则，日志会"
+            "说明。JS渲染/登录站生成不了，需手动补规则。").pack(
+            side="left", padx=4)
         self.btn(bar, "保存到书源库", self.save_generated).pack(
             side="left", padx=4)
         self.btn(bar, "导出JSON", self.export_generated).pack(
@@ -4516,6 +4705,25 @@ class App:
                 self.result_q.put(("make_done", None, None, str(e)))
         threading.Thread(target=work, daemon=True).start()
 
+    def edit_generated(self):
+        src = self._generated_from_text()
+        if src is None:
+            self.set_status("先生成书源，或右侧JSON有误")
+            return
+        import types as _types
+        holder = _types.SimpleNamespace(sources=[src])
+        holder.ordered_groups = lambda: sorted({
+            g for s_ in self.lib_sources for g in groups_of(s_)})
+        def after_change(msg):
+            self.generated = holder.sources[0]
+            self.make_json.delete("1.0", "end")
+            self.make_json.insert(
+                "1.0", json.dumps([self.generated],
+                                  ensure_ascii=False, indent=2))
+            self.set_status(msg + "（已回填到制作页JSON）")
+        holder.after_change = after_change
+        self.edit_source(holder, 0)
+
     def _generated_from_text(self):
         text = self.make_json.get("1.0", "end").strip()
         if not text:
@@ -4570,6 +4778,29 @@ class App:
             self.set_status(f"已导出到 {path}")
 
     # ---------- 单条编辑 ----------
+    def show_help(self, title, text):
+        dlg = tk.Toplevel(self.root)
+        apply_dark_titlebar(dlg)
+        dlg.title(title)
+        dlg.geometry("560x420")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        box = self.rounded_box(dlg, expand=True)
+        txt = tk.Text(box, bg=BG_INPUT, fg=TEXT, font=(FONT, 11),
+                      relief="flat", wrap="word")
+        txt.pack(fill="both", expand=True, pady=6)
+        txt.insert("1.0", text)
+        txt.configure(state="disabled")
+        RoundedButton(dlg, "知道了", dlg.destroy,
+                      primary=True).pack(pady=10)
+        dlg.grab_set()
+
+    def help_btn(self, parent, title, text):
+        b = RoundedButton(parent, "？",
+                          lambda: self.show_help(title, text),
+                          font_size=10, padx=8, height=26, radius=13)
+        return b
+
     def edit_source(self, panel, idx):
         is_new = idx is None
         working = copy.deepcopy(panel.sources[idx]) if not is_new else {
@@ -4621,6 +4852,12 @@ class App:
                 txt.insert("1.0", json.dumps(working, ensure_ascii=False,
                                              indent=2))
                 widgets["__json__"] = txt
+                self.help_btn(
+                    inner, "JSON页签",
+                    "完整书源JSON，可直接改任意字段，未知字段原样保留。"
+                    "改完点底部「应用JSON」再保存；或直接点保存，"
+                    "JSON与表单不一致时以JSON为准。").pack(
+                    anchor="e", pady=2)
                 continue
             # 可滚动表单
             canvas = tk.Canvas(frame, bg=BG, highlightthickness=0, bd=0)
@@ -4691,6 +4928,10 @@ class App:
                         w.insert(0, str(val))
                     w.grid(row=row, column=1, sticky="ew", pady=4)
                 widgets[path] = (kind, w)
+                self.help_btn(form, label,
+                              field_help(path)).grid(
+                    row=row, column=2, sticky="w", padx=(6, 2),
+                    pady=4)
                 row += 1
         show_tab("基础")
         bot = tk.Frame(dlg, bg=BG)
