@@ -20,7 +20,14 @@ jobs:
     steps:
       - name: Install build deps
         run: |
-          apt-get update
+          # bullseye LTS 已于 2026-08-31 结束，主镜像的
+          # bullseye-security 包已 404，改指 archive 镜像
+          cat > /etc/apt/sources.list <<'SRC'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian bullseye-updates main
+          deb http://archive.debian.org/debian-security bullseye-security main
+          SRC
+          apt-get -o Acquire::Check-Valid-Until=false update
           apt-get install -y python3 python3-pip python3-tk \
             python3-dev gcc git curl dpkg-dev
           python3 --version
