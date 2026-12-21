@@ -4031,7 +4031,7 @@ EDIT_FIELDS = [
         ("校验关键字", "ruleSearch.checkKeyWord", "entry"),
     ]),
     ("发现", [
-        ("发现地址 exploreUrl", "exploreUrl", "text"),
+        ("发现地址 exploreUrl", "exploreUrl", "explore"),
         ("书籍列表 bookList", "ruleExplore.bookList", "entry"),
         ("书名 name", "ruleExplore.name", "entry"),
         ("作者 author", "ruleExplore.author", "entry"),
@@ -4778,6 +4778,77 @@ class App:
             self.set_status(f"已导出到 {path}")
 
     # ---------- 单条编辑 ----------
+    def _explore_editor(self, parent, val):
+        """发现地址列表编辑：每行一个分类（名称+地址），可增删。
+        解析JSON数组/旧格式(名称::地址)；@js等无法解析时退回文本框。"""
+        entries, raw = [], None
+        v = (val or "").strip() if isinstance(val, str) else val
+        if isinstance(v, list):
+            entries = [(str(e.get("title", "")), str(e.get("url", "")))
+                       for e in v if isinstance(e, dict)]
+        elif v:
+            try:
+                data = json.loads(v)
+                if isinstance(data, list):
+                    entries = [(str(e.get("title", "")),
+                                str(e.get("url", "")))
+                               for e in data if isinstance(e, dict)]
+                else:
+                    raw = v
+            except Exception:
+                lines = [ln.strip() for ln in v.splitlines()
+                         if ln.strip()]
+                if lines and all("::" in ln for ln in lines):
+                    entries = [tuple(ln.split("::", 1))
+                               for ln in lines]
+                else:
+                    raw = v
+        frame = tk.Frame(parent, bg=BG_PANEL)
+        if raw is not None:
+            txt = tk.Text(frame, bg=BG_INPUT, fg=TEXT,
+                          font=(FONT, 10), relief="flat", wrap="word",
+                          height=6, insertbackground=TEXT)
+            txt.pack(fill="x")
+            txt.insert("1.0", raw)
+            frame._get_value = lambda: txt.get("1.0", "end").strip()
+            return frame
+        rows_frame = tk.Frame(frame, bg=BG_PANEL)
+        rows_frame.pack(fill="x")
+        rows = []
+
+        def add_row(title="", url=""):
+            r = tk.Frame(rows_frame, bg=BG_PANEL)
+            r.pack(fill="x", pady=2)
+            t_ent = self.entry(r, width=18)
+            t_ent.pack(side="left", padx=(0, 6))
+            if title:
+                t_ent.insert(0, title)
+            u_ent = self.entry(r, width=52)
+            u_ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            if url:
+                u_ent.insert(0, url)
+            pair = (t_ent, u_ent)
+            rows.append(pair)
+            RoundedButton(r, "删除",
+                          lambda: (rows.remove(pair), r.destroy()),
+                          font_size=9, padx=10, height=28,
+                          radius=8).pack(side="left")
+        for t, u in entries:
+            add_row(t, u)
+        if not entries:
+            add_row()
+        RoundedButton(frame, "+ 添加分类", lambda: add_row(),
+                      font_size=9, padx=12, height=28,
+                      radius=8).pack(anchor="w", pady=(4, 2))
+
+        def get_value():
+            out = [{"title": t.get().strip(), "url": u.get().strip()}
+                   for t, u in rows
+                   if t.get().strip() or u.get().strip()]
+            return json.dumps(out, ensure_ascii=False) if out else ""
+        frame._get_value = get_value
+        return frame
+
     def show_help(self, title, text):
         dlg = tk.Toplevel(self.root)
         apply_dark_titlebar(dlg)
@@ -4885,7 +4956,10 @@ class App:
                 self.label(form, label, bold=True, size=9).grid(
                     row=row, column=0, sticky="w", padx=(2, 10), pady=4)
                 val = get_path(working, path)
-                if kind == "text":
+                if kind == "explore":
+                    w = self._explore_editor(form, val)
+                    w.grid(row=row, column=1, sticky="ew", pady=4)
+                elif kind == "text":
                     w = tk.Text(form, bg=BG_INPUT, fg=TEXT,
                                 font=(FONT, 10), relief="flat",
                                 insertbackground=TEXT, wrap="word",
@@ -4959,7 +5033,9 @@ class App:
             for tab_name, fields in EDIT_FIELDS:
                 for label, path, kind in fields:
                     _k, w = widgets[path]
-                    if kind == "text":
+                    if kind == "explore":
+                        set_path(out, path, w._get_value())
+                    elif kind == "text":
                         v = w.get("1.0", "end").strip()
                         if path in ("homepageModules", "ruleReview") and v:
                             try:
