@@ -224,6 +224,22 @@ def dup_map(sources):
 
 
 # ---------------- 网络 ----------------
+def _read_limited(chunks, max_bytes, deadline):
+    """流式读取：到 max_bytes 即停；慢滴响应超过总截止时间抛 Timeout。
+    chunks 为可迭代的 bytes（requests iter_content / urllib 分块读）。"""
+    buf, total = [], 0
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if time.time() > deadline:
+            raise TimeoutError("响应读取超时（慢滴）")
+        buf.append(chunk)
+        total += len(chunk)
+        if total >= max_bytes:
+            break
+    return b"".join(buf)[:max_bytes]
+
+
 def fetch(url, method="GET", body=None, headers=None, charset=None,
           timeout=15, session=None, max_bytes=32 * 1024 * 1024):
     """返回 (status, text, final_url)。charset 为空时自动探测。"""
@@ -234,9 +250,11 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
     if HAS_REQUESTS:
         req_fn = session.request if session is not None \
             else requests.request
+        deadline = time.time() + max(timeout * 3, timeout + 5)
         try:
             r = req_fn(method, url, data=body, headers=hdrs,
-                       timeout=timeout, allow_redirects=True)
+                       timeout=timeout, allow_redirects=True,
+                       stream=True)
         except requests.exceptions.SSLError:
             # 证书过期/自签/老TLS站点很多：降安全级别+跳过验证重试
             import ssl as _ssl
@@ -265,29 +283,46 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
                 warnings.simplefilter("ignore")
                 r = legacy.request(method, url, data=body,
                                    headers=hdrs, timeout=timeout,
-                                   allow_redirects=True, verify=False)
+                                   allow_redirects=True, verify=False,
+                                   stream=True)
             if session is not None:
                 session.cookies.update(legacy.cookies)
-        raw = r.content[:max_bytes]
+        try:
+            raw = _read_limited(r.iter_content(65536), max_bytes,
+                                deadline)
+        finally:
+            r.close()
         status, final = r.status_code, r.url
         ctype = r.headers.get("Content-Type", "")
     else:
         data = body.encode("utf-8") if isinstance(body, str) else body
         req = urllib.request.Request(url, data=data, headers=hdrs,
                                      method=method)
+        deadline = time.time() + max(timeout * 3, timeout + 5)
+
+        def _chunks(resp):
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    return
+                yield chunk
+
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw, status, final = r.read(), r.status, r.geturl()
+                raw = _read_limited(_chunks(r), max_bytes, deadline)
+                status, final = r.status, r.geturl()
                 ctype = r.headers.get("Content-Type", "")
         except urllib.error.HTTPError as e:
-            raw, status, final = e.read(), e.code, url
+            raw = _read_limited(_chunks(e), max_bytes, deadline)
+            status, final = e.code, url
             ctype = e.headers.get("Content-Type", "") if e.headers else ""
     enc = charset
     if not enc:
         m = re.search(r"charset=([\w-]+)", ctype or "", re.I)
         enc = m.group(1) if m else None
     if not enc:
-        m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", raw[:4096], re.I)
+        m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)",
+                      raw[:65536], re.I)
         enc = m.group(1).decode("ascii", "ignore") if m else "utf-8"
     if enc.lower() in ("gb2312", "gbk", "gb18030"):
         enc = "gb18030"
@@ -304,7 +339,10 @@ VOID_TAGS = {"br", "img", "input", "meta", "link", "hr", "area", "base",
 
 
 class Node:
-    __slots__ = ("tag", "attrs", "children", "parent", "text_parts")
+    # content: 文本与子节点按文档顺序交错存放（text() 顺序才正确）；
+    # children/text_parts 保留兼容旧调用
+    __slots__ = ("tag", "attrs", "children", "parent", "text_parts",
+                 "content")
 
     def __init__(self, tag, attrs, parent):
         self.tag = tag
@@ -312,17 +350,26 @@ class Node:
         self.children = []
         self.parent = parent
         self.text_parts = []
+        self.content = []
 
     def text(self):
-        parts = list(self.text_parts)
-        for c in self.children:
-            parts.append(c.text())
+        if self.tag in ("script", "style"):
+            return ""
+        parts, stack = [], list(reversed(self.content))
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                parts.append(item)
+            elif item.tag not in ("script", "style"):
+                stack.extend(reversed(item.content))
         return "".join(parts)
 
     def iter_all(self):
-        yield self
-        for c in self.children:
-            yield from c.iter_all()
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            yield node
+            stack.extend(reversed(node.children))
 
     def classes(self):
         return (self.attrs.get("class") or "").split()
@@ -334,10 +381,22 @@ class _DOMParser(HTMLParser):
         self.root = Node("root", {}, None)
         self.stack = [self.root]
 
+    # 隐含闭合：<li>One<li>Two 这类省略结束标签的写法
+    _IMPLIED_CLOSE = {"li": {"li"}, "p": {"p"}, "tr": {"tr", "td", "th"},
+                      "td": {"td", "th"}, "th": {"td", "th"},
+                      "option": {"option"}, "dt": {"dt", "dd"},
+                      "dd": {"dt", "dd"}}
+
     def handle_starttag(self, tag, attrs):
+        closers = self._IMPLIED_CLOSE.get(tag)
+        if closers:
+            while len(self.stack) > 1 and \
+                    self.stack[-1].tag in closers:
+                self.stack.pop()
         node = Node(tag, {k.lower(): (v or "") for k, v in attrs},
                     self.stack[-1])
         self.stack[-1].children.append(node)
+        self.stack[-1].content.append(node)
         if tag not in VOID_TAGS:
             self.stack.append(node)
 
@@ -355,6 +414,7 @@ class _DOMParser(HTMLParser):
     def handle_data(self, data):
         if data.strip():
             self.stack[-1].text_parts.append(data)
+            self.stack[-1].content.append(data)
 
 
 def parse_dom(html):
@@ -793,9 +853,8 @@ _JS_LIB_LOCK = threading.Lock()
 
 def _node_html(node):
     attrs = "".join(f' {k}="{v}"' for k, v in node.attrs.items())
-    inner = "".join(node.text_parts)
-    for c in node.children:
-        inner += _node_html(c)
+    inner = "".join(item if isinstance(item, str)
+                    else _node_html(item) for item in node.content)
     return f"<{node.tag}{attrs}>{inner}</{node.tag}>"
 
 
@@ -1329,7 +1388,10 @@ def build_search_request(src, keyword, surl_override=None):
         body = {k: str(v).replace("{{key}}", keyword)
                 .replace("{{page}}", "1") for k, v in body.items()}
         body = re.sub(r"\{\{[^}]*\}\}", keyword,
-                      urlencode(body))
+                      urlencode(body, encoding="gb18030"
+                                if charset and
+                                charset.lower().startswith("gb")
+                                else "utf-8"))
     elif body:
         body = str(body).replace("{{key}}", enc_key) \
             .replace("{{page}}", "1")
@@ -1441,6 +1503,25 @@ def _js_headers(engine, src, kw):
     return parse_headers(src)
 
 
+def _source_needs_js(src):
+    """检验是否需要 JS 引擎。子进程隔离判定与内层共用此函数，
+    避免 {{java./source./cookie.}} 模板或 header JS 漏判后
+    在主进程执行死循环 JS 卡死检验线程。"""
+    rule = src.get("ruleSearch") or {}
+    bl = rule.get("bookList") or "" if isinstance(rule, dict) else ""
+    header_raw = src.get("header") or ""
+    fields = [src.get("searchUrl") or "", bl,
+              header_raw if isinstance(header_raw, str) else ""]
+    for x in fields:
+        if not isinstance(x, str):
+            continue
+        if "@js:" in x or "<js>" in x:
+            return True
+        if re.search(r"\{\{[^}]*(java\.|source\.|cookie\.)", x):
+            return True
+    return False
+
+
 def _test_source_inner(src, timeout=15):
     """真实执行搜索并用规则取数。返回 (status, info, ms)。
     status: ok有效 / fail失效 / unknown无法判定（反爬、验证码、
@@ -1459,12 +1540,7 @@ def _test_source_inner(src, timeout=15):
     if not book_list_rule.strip():
         return "unknown", "无搜索列表规则，无法判定", 0
     surl = src.get("searchUrl") or ""
-    header_raw = src.get("header") or ""
-    needs_js = any("@js:" in x or "<js>" in x for x in
-                   (surl, book_list_rule,
-                    header_raw if isinstance(header_raw, str) else "")) \
-        or bool(re.search(r"\{\{[^}]*(java\.|source\.|cookie\.)",
-                          surl))
+    needs_js = _source_needs_js(src)
     engine = None
     session = requests.Session() if HAS_REQUESTS else None
     if needs_js:
@@ -1631,13 +1707,7 @@ def _test_source_child(src, timeout, q):
 def test_source(src, timeout=15):
     """含JS的源放子进程执行：死循环JS超时杀进程，不卡死检验。
     （QuickJS时间限制与Python回调冲突，只能靠进程隔离。）"""
-    rule = src.get("ruleSearch") or {}
-    bl = rule.get("bookList") or "" if isinstance(rule, dict) else ""
-    header_raw = src.get("header") or ""
-    needs_js = any("@js:" in x or "<js>" in x for x in
-                   (src.get("searchUrl") or "", bl,
-                    header_raw if isinstance(header_raw, str) else ""))
-    if not needs_js or not HAS_QUICKJS:
+    if not _source_needs_js(src) or not HAS_QUICKJS:
         return _test_source_inner(src, timeout)
     import multiprocessing as mp
     t0 = time.time()
@@ -1939,17 +2009,18 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         site_name = urlparse(final).netloc
     base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
     log(f"站名：{site_name}")
-    charset = "gbk" if re.search(r"charset=[\"']?gb", html[:4096], re.I) \
-        else None
+    charset = "gbk" if re.search(r"charset\s*=\s*[\"']?gb",
+                                 html[:65536], re.I) else None
     form = _find_search_form(root, final)
     if not form:
         raise RuntimeError("首页未找到搜索表单（可能是JS渲染或无搜索功能）")
     action, method, key_name, hidden = form
     log(f"搜索表单：{method} {action} 参数={key_name}")
-    # 构建searchUrl
-    enc = quote(keyword.encode("gb18030")) if charset else quote(keyword)
+    # 构建searchUrl；GBK站自测请求也按GB18030编码关键词，
+    # 生成的searchUrl无论GET/POST都带charset选项（app据此编码）
     params = dict(hidden)
     params[key_name] = keyword
+    param_enc = "gb18030" if charset else "utf-8"
     if method == "POST":
         body_tpl = urlencode({**hidden, key_name: "{{key}}"},
                              safe="{}")
@@ -1957,13 +2028,17 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         if charset:
             opt["charset"] = charset
         search_url = action + "," + json.dumps(opt, ensure_ascii=False)
-        req = (action, "POST", urlencode(params),
+        req = (action, "POST", urlencode(params, encoding=param_enc),
                {"Content-Type": "application/x-www-form-urlencoded"})
     else:
-        q = urlencode({**hidden, key_name: "{{key}}"}, safe="{}")
+        q = urlencode({**hidden, key_name: "{{key}}"}, safe="{}",
+                      encoding=param_enc)
         sep = "&" if "?" in action else "?"
         search_url = action + sep + q
-        req = (action + sep + urlencode(params),)
+        if charset:
+            search_url += "," + json.dumps({"charset": charset},
+                                            ensure_ascii=False)
+        req = (action + sep + urlencode(params, encoding=param_enc),)
     try:
         s_status, s_html, s_final = fetch(
             *req, charset=charset, timeout=timeout)
@@ -3459,6 +3534,7 @@ class SourcePanel(tk.Frame):
         self.kind = kind            # lib / imp
         self.group_value = "全部分组"
         self.stat_filter = None     # ok/fail/unknown/dup/libdup
+        self.col_filter = {}        # 标题右键列筛选 {列: 值}
         self.visible = []
         self.sort_key = None        # 标题点击排序（仅显示，不改手动顺序）
         self.sort_rev = False
@@ -3717,6 +3793,20 @@ class SourcePanel(tk.Frame):
             elif status_sel != "全部" and \
                     STATUS_TEXT.get(st) != status_sel:
                 continue
+            if self.col_filter:
+                vals = {
+                    "enabled": "是" if flag_on(s, "enabled") else "否",
+                    "explore": "是" if flag_on(
+                        s, "enabledExplore") else "否",
+                    "search": "是" if flag_on(
+                        s, "enabledSearch") else "否",
+                    "dup": "是" if self.is_dup(i) else "否",
+                    "status": STATUS_TEXT.get(
+                        self.status_of(i), "未测试"),
+                }
+                if any(vals.get(c) != v
+                       for c, v in self.col_filter.items()):
+                    continue
             self.visible.append(i)
         if getattr(self, "sort_key", None):
             self.visible.sort(key=lambda i: self._sort_val(i),
@@ -3855,7 +3945,57 @@ class SourcePanel(tk.Frame):
                     import webbrowser
                     webbrowser.open(url.split("#")[0])
 
+    def _move_to_group(self, group):
+        sel = self.selected_idxs()
+        for i in sel:
+            self.sources[i]["bookSourceGroup"] = group
+        self.after_change(
+            f"{len(sel)} 个书源已移动到分组「{group}」")
+
+    def _heading_menu(self, e):
+        col_id = self.tree.identify_column(e.x)
+        cols = list(self.tree["columns"])
+        try:
+            col = cols[int(col_id[1:]) - 1]
+        except Exception:
+            return
+        options = {
+            "enabled": ["是", "否"], "explore": ["是", "否"],
+            "search": ["是", "否"], "dup": ["是", "否"],
+            "status": ["有效", "失效", "需JS判定", "未测试"],
+        }.get(col)
+        if not options:
+            return
+        menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
+                       activebackground=SEL_BG, activeforeground=TEXT)
+        cur = self.col_filter.get(col)
+        for v in options:
+            mark = "✓ " if cur == v else ""
+            menu.add_command(
+                label=f"{mark}{v}",
+                command=lambda v=v: self._set_col_filter(col, v))
+        menu.add_separator()
+        menu.add_command(label="清除本列筛选",
+                         command=lambda: self._set_col_filter(col, None))
+        if self.col_filter:
+            menu.add_command(label="清除全部列筛选",
+                             command=lambda: self._set_col_filter(
+                                 None, None))
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def _set_col_filter(self, col, value):
+        if col is None:
+            self.col_filter = {}
+        elif value is None:
+            self.col_filter.pop(col, None)
+        else:
+            self.col_filter[col] = value
+        self.refresh()
+
     def _tree_menu(self, e):
+        if self.tree.identify_region(e.x, e.y) == "heading":
+            self._heading_menu(e)
+            return
         iid = self.tree.identify_row(e.y)
         if not iid:
             return
@@ -3867,10 +4007,18 @@ class SourcePanel(tk.Frame):
         src = self.sources[idx]
         menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
                        activebackground=SEL_BG, activeforeground=TEXT)
+        move_menu = tk.Menu(menu, tearoff=0, bg=BG_PANEL, fg=TEXT,
+                            activebackground=SEL_BG,
+                            activeforeground=TEXT)
+        for g in self.ordered_groups():
+            move_menu.add_command(
+                label=g, command=lambda g=g: self._move_to_group(g))
         if len(sel) > 1:
             menu.add_command(
                 label=f"检验选中（{len(sel)}个）",
                 command=lambda: self.start_test(True))
+            menu.add_cascade(
+                label=f"移动到分组（{len(sel)}个）", menu=move_menu)
             menu.add_command(
                 label=f"删除选中（{len(sel)}个）",
                 command=self.delete_selected)
@@ -3885,6 +4033,7 @@ class SourcePanel(tk.Frame):
                              command=lambda: self.app.debug_dialog(src))
             menu.add_command(label="检验源",
                              command=lambda: self.start_test(True))
+            menu.add_cascade(label="移动到分组", menu=move_menu)
             menu.add_separator()
             menu.add_command(label="删除源",
                              command=self.delete_selected)
