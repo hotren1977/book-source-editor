@@ -65,7 +65,7 @@ DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 STATUS_TEXT = {"pending": "未测试", "testing": "测试中…", "ok": "有效",
                "fail": "失效", "unknown": "需JS判定", "dup": "重复",
                "libdup": "与库重复"}
-TYPE_TEXT = {0: "小说", 1: "听书", 2: "漫画", 3: "文件", 4: "视频"}
+TYPE_TEXT = {0: "文本", 1: "音频", 2: "图片", 3: "文件", 4: "视频"}
 
 # ---------- 深色电视墙配色（与 IPTV管理 完全一致） ----------
 BG = "#0b1220"
@@ -3801,6 +3801,8 @@ class SourcePanel(tk.Frame):
                     "search": "是" if flag_on(
                         s, "enabledSearch") else "否",
                     "dup": "是" if self.is_dup(i) else "否",
+                    "type": TYPE_TEXT.get(
+                        s.get("bookSourceType", 0), "?"),
                     "status": STATUS_TEXT.get(
                         self.status_of(i), "未测试"),
                 }
@@ -3945,6 +3947,25 @@ class SourcePanel(tk.Frame):
                     import webbrowser
                     webbrowser.open(url.split("#")[0])
 
+    def _mark_special(self):
+        sel = self.selected_idxs()
+        base_of = {0: "小说源", 1: "小说源", 3: "小说源",
+                   2: "图片源", 4: "视频源"}
+        for i in sel:
+            src = self.sources[i]
+            groups = [g for g in groups_of(src) if g != "未分组"]
+            if not any(g in ("小说源", "图片源", "视频源")
+                       for g in groups):
+                groups.insert(0, base_of.get(
+                    src.get("bookSourceType", 0), "小说源"))
+            if "🔞特殊源" not in groups:
+                groups.append("🔞特殊源")
+            src["bookSourceGroup"] = ",".join(groups)
+            name = src.get("bookSourceName") or ""
+            if not name.startswith("🔞"):
+                src["bookSourceName"] = "🔞" + name
+        self.after_change(f"{len(sel)} 个书源已标记为特殊源")
+
     def _move_to_group(self, group):
         sel = self.selected_idxs()
         for i in sel:
@@ -3962,6 +3983,7 @@ class SourcePanel(tk.Frame):
         options = {
             "enabled": ["是", "否"], "explore": ["是", "否"],
             "search": ["是", "否"], "dup": ["是", "否"],
+            "type": ["文本", "图片", "视频", "音频", "文件"],
             "status": ["有效", "失效", "需JS判定", "未测试"],
         }.get(col)
         if not options:
@@ -4019,6 +4041,8 @@ class SourcePanel(tk.Frame):
                 command=lambda: self.start_test(True))
             menu.add_cascade(
                 label=f"移动到分组（{len(sel)}个）", menu=move_menu)
+            menu.add_command(label="标记为特殊源",
+                             command=self._mark_special)
             menu.add_command(
                 label=f"删除选中（{len(sel)}个）",
                 command=self.delete_selected)
@@ -4034,6 +4058,8 @@ class SourcePanel(tk.Frame):
             menu.add_command(label="检验源",
                              command=lambda: self.start_test(True))
             menu.add_cascade(label="移动到分组", menu=move_menu)
+            menu.add_command(label="标记为特殊源",
+                             command=self._mark_special)
             menu.add_separator()
             menu.add_command(label="删除源",
                              command=self.delete_selected)
@@ -4379,7 +4405,7 @@ FIELD_HELP = {
     "bookSourceName": "书源显示名称，必填。同站多版本可用不同名称区分。",
     "bookSourceUrl": "书源唯一标识，通常是站点首页地址，必填。同站多源可在后面加 #标记 区分（如 https://a.com#1），#后不发给服务器。",
     "bookSourceGroup": "分组名，多个分组用逗号分隔，如：通常书源,快速书源。",
-    "bookSourceType": "0小说 1听书 2漫画 3文件 4视频。自制只做小说/漫画/视频。",
+    "bookSourceType": "0文本 1音频 2图片 3文件 4视频。自制只做文本/图片/视频。",
     "bookSourceComment": "注释说明，不参与解析。",
     "header": "请求头，JSON格式，如 {\"User-Agent\": \"...\"}。可写 <js>...</js> 动态生成。",
     "loginUrl": "登录页面地址，需要登录的站点填写。",
@@ -4807,10 +4833,10 @@ class App:
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
                      ("dup", "重复", WARN_FG, "dup"),
                      ("libdup", "与库重复", WARN_FG, "libdup"),
-                     ("type0", "小说", TEXT, "type0"),
-                     ("type2", "漫画", TEXT, "type2"),
+                     ("type0", "文本", TEXT, "type0"),
+                     ("type2", "图片", TEXT, "type2"),
                      ("type4", "视频", TEXT, "type4"),
-                     ("type1", "听书", TEXT, "type1"),
+                     ("type1", "音频", TEXT, "type1"),
                      ("type3", "文件", TEXT, "type3"))
         else:
             specs = (("total", "书源总数", TEXT, "__all__"),
@@ -4821,10 +4847,10 @@ class App:
                      ("fail", "失效", FAIL_FG, "fail"),
                      ("unknown", "需JS判定", WARN_FG, "unknown"),
                      ("dup", "重复", WARN_FG, "dup"),
-                     ("type0", "小说", TEXT, "type0"),
-                     ("type2", "漫画", TEXT, "type2"),
+                     ("type0", "文本", TEXT, "type0"),
+                     ("type2", "图片", TEXT, "type2"),
                      ("type4", "视频", TEXT, "type4"),
-                     ("type1", "听书", TEXT, "type1"),
+                     ("type1", "音频", TEXT, "type1"),
                      ("type3", "文件", TEXT, "type3"))
         for key, title, fg, filt in specs:
             cmd = (lambda f=filt: self._stat_click(f)) if filt else None
@@ -5105,7 +5131,7 @@ class App:
         self.label(bar, "类型", bold=True).pack(side="left", padx=(10, 4))
         self.make_type = ttk.Combobox(
             bar, width=10, state="readonly", style="Dark.TCombobox",
-            values=["自动识别", "小说", "漫画", "视频"])
+            values=["自动识别", "文本", "图片", "视频"])
         self.make_type.pack(side="left", padx=4)
         self.make_type.set("自动识别")
         self.label(bar, "分组", bold=True).pack(side="left", padx=(10, 4))
@@ -5118,9 +5144,9 @@ class App:
             side="left", padx=4)
         self.help_btn(
             bar, "书源制作",
-            "输入小说/漫画/视频站首页网址，自动分析搜索表单→搜索结果"
+            "输入文本/图片/视频站首页网址，自动分析搜索表单→搜索结果"
             "→详情→目录→正文→发现页，逐站推导规则并自验证。\n\n"
-            "类型可选自动识别/小说/漫画/视频。生成后可点「编辑书源」"
+            "类型可选自动识别/文本/图片/视频。生成后可点「编辑书源」"
             "用和书源库一样的表单界面手动改规则（每个字段旁有？"
             "说明），也可直接改右侧JSON。\n\n"
             "搜索需验证码或接口无响应时，改用分类页推导规则，日志会"
@@ -5131,7 +5157,7 @@ class App:
         self.btn(bar, "导出JSON", self.export_generated).pack(
             side="left", padx=4)
         hint = self.panel(self.tab_make)
-        self.label(hint, "输入小说/漫画/视频站首页网址，自动分析搜索表单→搜索结果"
+        self.label(hint, "输入文本/图片/视频站首页网址，自动分析搜索表单→搜索结果"
                    "→详情→目录→正文，生成阅读3.0书源并自验证每一步。"
                    "适用于有搜索表单的传统HTML站点；JS渲染/验证码/"
                    "登录站需生成后到书源库手动补规则。",
@@ -5167,7 +5193,7 @@ class App:
             self._making = False
             self.set_status("先输入网站网址")
             return
-        ftype = {"小说": 0, "漫画": 2, "视频": 4}.get(
+        ftype = {"文本": 0, "图片": 2, "视频": 4}.get(
             self.make_type.get())
         group = self.make_group.get().strip()
         self.make_log.delete("1.0", "end")
