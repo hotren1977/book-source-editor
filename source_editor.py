@@ -153,7 +153,8 @@ def norm_url(u):
     p = urlparse(u)
     if p.scheme and p.netloc:
         path = p.path.rstrip("/") or "/"
-        return f"{p.scheme.lower()}://{p.netloc.lower()}{path}"
+        return f"{p.scheme.lower()}://{p.netloc.lower()}{path}" + \
+            (f"?{p.query}" if p.query else "")
     return u.rstrip("/").lower()
 
 
@@ -409,7 +410,7 @@ def _select_segment(nodes, seg):
         # class.a b c!0 / class.a.1 / class.a[0:4] 等写法
         spec = ""
         sm = re.search(r"(\[\d*:\d*\]|[.!:][-\d:]+)$", rest)
-        if sm and kind == "class":
+        if sm:
             spec, rest = sm.group(1), rest[:sm.start()]
         names = rest.split()
         name = names[0] if names else ""
@@ -591,7 +592,8 @@ def eval_elements(root, rule):
     rule = (rule or "").strip()
     if not rule or "@js" in rule or "<js>" in rule:
         return []
-    if rule.startswith("-"):
+    reverse = rule.startswith("-")
+    if reverse:
         rule = rule[1:]
     rule = rule.split("##")[0]
     for alt in rule.split("||"):
@@ -599,7 +601,7 @@ def eval_elements(root, rule):
         if alt.startswith(("//", "@XPath", "@xpath")):
             nodes = _xpath_elements(root, alt)
             if nodes:
-                return nodes
+                return nodes[::-1] if reverse else nodes
             continue
         if alt.startswith("@css:"):
             alt = alt[5:]
@@ -619,7 +621,7 @@ def eval_elements(root, rule):
             if not nodes:
                 break
         if nodes:
-            return nodes
+            return nodes[::-1] if reverse else nodes
     return []
 
 
@@ -654,7 +656,7 @@ def eval_string(root, rule, base_url=""):
                 if val:
                     if replace:
                         try:
-                            val = re.sub(replace[0], replace[1], val)
+                            val = re.sub(replace[0], re.sub(r"\$(\d+)", r"\\g<\1>", replace[1]), val)
                         except re.error:
                             pass
                     return val.strip()
@@ -690,7 +692,7 @@ def eval_string(root, rule, base_url=""):
         if val:
             if replace:
                 try:
-                    val = re.sub(replace[0], replace[1], val)
+                    val = re.sub(replace[0], re.sub(r"\$(\d+)", r"\\g<\1>", replace[1]), val)
                 except re.error:
                     pass
             return val.strip()
@@ -1545,7 +1547,12 @@ def _test_source_inner(src, timeout=15):
                     session=session, max_bytes=2 * 1024 * 1024)
                 break
             except Exception as e:
-                last = ("fail", f"请求失败: {type(e).__name__}", ms())
+                en = type(e).__name__
+                why = ("连接超时（站点无响应）" if "Timeout" in en
+                       else "SSL证书/协议错误" if "SSL" in en
+                       else "域名解析/连接失败（站点可能已关）"
+                       if "Connection" in en else en)
+                last = ("fail", f"请求失败：{why}", ms())
                 if _try == 0 and "Connection" in type(e).__name__:
                     # http/https写反或站点换协议时互换再试
                     url = ("http://" + url[8:]) if \
@@ -1555,11 +1562,11 @@ def _test_source_inner(src, timeout=15):
         if status is None:
             continue
         if status in (403, 429, 503):
-            last = ("fail", f"HTTP {status}（反爬）", ms())
+            last = ("fail", f"HTTP {status}（反爬拦截，搜索不可用）",
+                    ms())
             continue
         if status >= 400:
-            last = ("fail", f"HTTP {status}", ms())
-            continue
+            return "fail", f"HTTP {status}（搜索地址失效）", ms()
         if len(text) < 50:
             last = ("fail", f"响应过短({len(text)}字)", ms())
             continue
@@ -1603,7 +1610,7 @@ def _test_source_inner(src, timeout=15):
             name = eval_string(items[0], rule.get("name") or "", final)
             if name:
                 return "ok", f"搜索返回{len(items)}条，首条" \
-                             f"《{name[:20]}》", ms()
+                             f"《{name[:20]}》（HTTP {status}）", ms()
             return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms()
         if kw in text:
             last = ("unknown", "页面含关键词但列表规则未命中"
@@ -3611,7 +3618,7 @@ class SourcePanel(tk.Frame):
                        ("libdup", WARN_FG)):
             self.tree.tag_configure(st, foreground=fg)
         self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
-        self.tree.bind("<Double-1>", lambda e: self.edit_selected())
+        self.tree.bind("<Double-1>", self._tree_double)
         self.tree.bind("<Button-1>", self._tree_click)
         self.tree.bind("<ButtonPress-3>", self._tree_menu)
         self.tree.bind("<Control-a>", self._select_all)
@@ -3665,6 +3672,9 @@ class SourcePanel(tk.Frame):
 
     def refresh(self):
         groups = ["全部分组"] + self.ordered_groups()
+        for g in self.group_order:
+            if g not in groups:
+                groups.append(g)
         self.chips.set_groups(groups)
         self.group_value = self.chips.get()
         kw = self.search_entry.get().strip().lower()
@@ -3690,13 +3700,19 @@ class SourcePanel(tk.Frame):
                 if (s.get("bookSourceType") or 0) != \
                         int(self.stat_filter[4:]):
                     continue
-            elif self.stat_filter in ("dup", "libdup"):
+            elif self.stat_filter == "libdup":
+                if not self.is_lib_dup(i):
+                    continue
+            elif self.stat_filter == "dup":
                 if not self.is_dup(i):
                     continue
             elif self.stat_filter and st != self.stat_filter:
                 continue
             if status_sel == "重复":
                 if not self.is_dup(i):
+                    continue
+            elif status_sel == "与库重复":
+                if not self.is_lib_dup(i):
                     continue
             elif status_sel != "全部" and \
                     STATUS_TEXT.get(st) != status_sel:
@@ -3821,8 +3837,16 @@ class SourcePanel(tk.Frame):
             self.app.save_library()
         self.app.set_status("排序已更新")
 
+    def _tree_double(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid:
+            self.tree.selection_set(iid)
+            self.app.edit_source(self, int(iid))
+
     def _tree_click(self, e):
         # 点击书源URL列在浏览器打开
+        if e.state & 0x0005:  # Ctrl/Shift多选时不开
+            return
         if self.tree.identify_column(e.x) == "#11":
             iid = self.tree.identify_row(e.y)
             if iid:
@@ -3919,9 +3943,18 @@ class SourcePanel(tk.Frame):
         return False
 
     # ---------- 分组管理 ----------
+    def _valid_group_name(self, name):
+        if name in ("全部分组", "未分组") or \
+                any(c in name for c in ",;，；"):
+            messagebox.showerror(
+                "分组名不合法",
+                "不能用「全部分组/未分组」，也不能含逗号分号")
+            return False
+        return True
+
     def group_add(self):
         name = self.app.ask_text("新增分组", "分组名称")
-        if not name:
+        if not name or not self._valid_group_name(name):
             return
         if name not in self.group_order:
             self.group_order.append(name)
@@ -3934,7 +3967,7 @@ class SourcePanel(tk.Frame):
 
     def group_rename(self, old):
         new = self.app.ask_text("重命名分组", f"「{old}」改为", old)
-        if not new or new == old:
+        if not new or new == old or not self._valid_group_name(new):
             return
         for s in self.sources:
             parts = [new if p == old else p for p in groups_of(s)]
@@ -4054,7 +4087,7 @@ class SourcePanel(tk.Frame):
                 f"共 {len(groups)} 组重复、{len(dups)} 个书源"
                 "（列表已筛选显示）：\n\n" + "\n".join(lines[:15]) +
                 "\n\n删除重复项、每组只保留第一个？"):
-            keep = {idxs[0] for idxs in groups.values()}
+            keep = {min(idxs) for idxs in groups.values()}
             for i in sorted(dups, reverse=True):
                 if i not in keep:
                     del self.sources[i]
@@ -4404,7 +4437,7 @@ class App:
         self.testing = False
         self.stop_event = threading.Event()
         self.result_q = queue.Queue()
-        self.workers_var = tk.IntVar(value=8)
+        self.workers_var = tk.IntVar(value=16)
         self.timeout_var = tk.IntVar(value=15)
         self.generated = None
         self.current_tab = "lib"
@@ -4667,10 +4700,10 @@ class App:
             return st
         # 旧版本改名后key对不上：按URL回退匹配并迁移
         prefix = norm_url(src.get("bookSourceUrl")) + "|"
-        for k in list(self.status):
-            if k.startswith(prefix):
-                self.status[src_key(src)] = self.status.pop(k)
-                return self.status[src_key(src)]
+        cands = [k for k in self.status if k.startswith(prefix)]
+        if len(cands) == 1:
+            self.status[src_key(src)] = self.status.pop(cands[0])
+            return self.status[src_key(src)]
         return {}
 
     def update_stats(self):
@@ -4788,17 +4821,29 @@ class App:
             self.status[src_key(panel.sources[i])] = \
                 {"status": "testing", "info": "", "ms": ""}
         panel.refresh()
-        workers = max(1, self.workers_var.get())
+        workers = min(32, max(1, self.workers_var.get()))
         timeout = max(3, self.timeout_var.get())
 
         def work():
+            host_sems = {}
+            host_lock = threading.Lock()
+
+            def run_one(src):
+                host = urlparse(
+                    (src.get("bookSourceUrl") or "")
+                    .split("#")[0]).netloc
+                with host_lock:
+                    sem = host_sems.setdefault(
+                        host, threading.Semaphore(2))
+                with sem:
+                    return test_source(src, timeout)
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {}
                 for i in idxs:
                     if self.stop_event.is_set():
                         break
                     src = copy.deepcopy(panel.sources[i])
-                    futs[ex.submit(test_source, src, timeout)] = i
+                    futs[ex.submit(run_one, src)] = i
                 for fut in as_completed(futs):
                     if self.stop_event.is_set():
                         break
@@ -4871,6 +4916,7 @@ class App:
                     self.make_log.insert("end", msg[1] + "\n")
                     self.make_log.see("end")
                 elif kind == "make_done":
+                    self._making = False
                     _, source, report, err = msg
                     self.make_btn.set_primary(True)
                     if err:
@@ -4890,7 +4936,10 @@ class App:
                     self.make_log.see("end")
         except queue.Empty:
             pass
-        self.root.after(120, self._poll_results)
+        except Exception:
+            pass
+        finally:
+            self.root.after(120, self._poll_results)
 
     # ---------- 书源制作页签 ----------
     def _build_make_tab(self):
@@ -4959,11 +5008,19 @@ class App:
         self.make_json.pack(fill="both", expand=True, pady=6)
 
     def start_make(self):
+        if getattr(self, "_making", False):
+            self.set_status("正在制作中，等完成再点")
+            return
+        self._making = True
         url = self.make_url.get().strip()
         kw = self.make_kw.get().strip() or "我的"
         if not url or url == "https://":
+            self._making = False
             self.set_status("先输入网站网址")
             return
+        ftype = {"小说": 0, "漫画": 2, "视频": 4}.get(
+            self.make_type.get())
+        group = self.make_group.get().strip()
         self.make_log.delete("1.0", "end")
         self.set_status(f"正在分析 {url} …")
 
@@ -4972,11 +5029,8 @@ class App:
 
         def work():
             try:
-                ftype = {"小说": 0, "漫画": 2, "视频": 4}.get(
-                    self.make_type.get())
                 source, report = generate_source(
                     url, kw, log=log, force_type=ftype)
-                group = self.make_group.get().strip()
                 if group:
                     source["bookSourceGroup"] = group
                 self.result_q.put(("make_done", source, report, None))
@@ -5377,6 +5431,8 @@ class App:
         self.label(bot, "保存只改表单字段，未知字段原样保留",
                    muted=True, size=9).pack(side="left")
 
+        json_applied = [False]
+
         def apply_json():
             nonlocal working
             try:
@@ -5386,6 +5442,7 @@ class App:
                 if not isinstance(data, dict):
                     raise ValueError("JSON必须是书源对象")
                 working = data
+                json_applied[0] = True
                 self.set_status("JSON已应用，保存后生效"
                                 "（表单页签仍显示旧值）")
                 messagebox.showinfo("已应用", "JSON已应用，点保存生效。")
@@ -5428,7 +5485,13 @@ class App:
                     json_data = json_data[0]
             except Exception:
                 json_data = None
-            if json_data is not None and json_data != working:
+            if json_applied[0]:
+                out = copy.deepcopy(working)
+            elif json_data is not None and json_data != working:
+                if not isinstance(json_data, dict):
+                    messagebox.showerror("JSON有误",
+                                         "JSON必须是书源对象")
+                    return
                 out = json_data
             else:
                 out = collect()
