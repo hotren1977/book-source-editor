@@ -3625,10 +3625,15 @@ class SourcePanel(tk.Frame):
                         "重复"])
             self.status_combo.set("全部")
             self.status_combo.pack(side="left")
-            self.status_combo.bind("<<ComboboxSelected>>",
-                                   lambda e: self.refresh())
+            self.status_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda e: (self.col_filter.clear(), self.refresh()))
             app.btn(bar2, "删除失效项", self.delete_failed).pack(
                 side="left", padx=10)
+            app.btn(bar2, "规范分组", self.normalize_groups).pack(
+                side="left", padx=4)
+            app.btn(bar2, "规范书源名", self.normalize_names).pack(
+                side="left", padx=4)
             app.btn(bar2, "导出检验报告", self.export_report).pack(
                 side="left", padx=4)
             app.label(bar2, "并发", muted=True).pack(side="left",
@@ -3660,10 +3665,15 @@ class SourcePanel(tk.Frame):
                         "重复", "与库重复"])
             self.status_combo.set("全部")
             self.status_combo.pack(side="left")
-            self.status_combo.bind("<<ComboboxSelected>>",
-                                   lambda e: self.refresh())
+            self.status_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda e: (self.col_filter.clear(), self.refresh()))
             app.btn(row, "删除失效项", self.delete_failed).pack(
                 side="left", padx=10)
+            app.btn(row, "规范分组", self.normalize_groups).pack(
+                side="left", padx=4)
+            app.btn(row, "规范书源名", self.normalize_names).pack(
+                side="left", padx=4)
             app.label(row, "单击选中 · Ctrl多选 · Ctrl+A全选 · 双击编辑 · 点标题排序",
                       muted=True, size=9).pack(side="left", padx=8)
             self.chips_parent = filt
@@ -3803,10 +3813,12 @@ class SourcePanel(tk.Frame):
                     "dup": "是" if self.is_dup(i) else "否",
                     "type": TYPE_TEXT.get(
                         s.get("bookSourceType", 0), "?"),
+                    "group": None,
                     "status": STATUS_TEXT.get(
                         self.status_of(i), "未测试"),
                 }
-                if any(vals.get(c) != v
+                if any((v not in groups_of(s)) if c == "group"
+                       else vals.get(c) != v
                        for c, v in self.col_filter.items()):
                     continue
             self.visible.append(i)
@@ -3947,6 +3959,39 @@ class SourcePanel(tk.Frame):
                     import webbrowser
                     webbrowser.open(url.split("#")[0])
 
+    def normalize_groups(self):
+        base_of = {0: "小说源", 1: "小说源", 3: "小说源",
+                   2: "图片源", 4: "视频源"}
+        for i in self.visible:
+            src = self.sources[i]
+            special = "特殊" in (src.get("bookSourceGroup") or "")
+            base = base_of.get(src.get("bookSourceType", 0), "小说源")
+            src["bookSourceGroup"] = base + \
+                (",🔞特殊源" if special else "")
+        order = ["小说源", "图片源", "视频源", "🔞特殊源"]
+        if self.kind == "lib":
+            self.app.lib_group_order = order
+        else:
+            self.app.imp_group_order = order
+        self.after_change(
+            f"当前列表 {len(self.visible)} 个书源分组已规范")
+
+    def normalize_names(self):
+        for i in self.visible:
+            src = self.sources[i]
+            special = "特殊" in (src.get("bookSourceGroup") or "")
+            name = re.sub(
+                r"[\U0001F000-\U0001FAFF☀-➿⬀-⯿️\s]+", "",
+                src.get("bookSourceName") or "")
+            old_key = src_key(src)
+            src["bookSourceName"] = ("🔞" + name) if special else name
+            new_key = src_key(src)
+            if old_key != new_key and old_key in self.app.status:
+                self.app.status[new_key] = \
+                    self.app.status.pop(old_key)
+        self.after_change(
+            f"当前列表 {len(self.visible)} 个书源名称已规范")
+
     def _mark_special(self):
         sel = self.selected_idxs()
         base_of = {0: "小说源", 1: "小说源", 3: "小说源",
@@ -3980,12 +4025,15 @@ class SourcePanel(tk.Frame):
             col = cols[int(col_id[1:]) - 1]
         except Exception:
             return
-        options = {
+        if col == "group":
+            options = self.ordered_groups()
+        else:
+            options = {
             "enabled": ["是", "否"], "explore": ["是", "否"],
             "search": ["是", "否"], "dup": ["是", "否"],
             "type": ["文本", "图片", "视频", "音频", "文件"],
             "status": ["有效", "失效", "需JS判定", "未测试"],
-        }.get(col)
+            }.get(col)
         if not options:
             return
         menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
@@ -4861,6 +4909,7 @@ class App:
     def _stat_click(self, filt):
         panel = self.lib_panel if self.current_tab == "lib" \
             else self.imp_panel
+        panel.col_filter = {}
         if filt == "__all__":
             panel.stat_filter = None
             panel.status_combo.set("全部")
