@@ -3839,7 +3839,7 @@ class SourcePanel(tk.Frame):
         if iid not in sel:
             self.tree.selection_set(iid)
             sel = (iid,)
-        idx = self.visible[int(iid)]
+        idx = int(iid)  # iid即源下标
         src = self.sources[idx]
         menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
                        activebackground=SEL_BG, activeforeground=TEXT)
