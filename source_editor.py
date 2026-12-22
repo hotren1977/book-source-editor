@@ -2310,9 +2310,16 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         href_words = ("sort", "category", "rank", "fenlei",
                       "paihang", "wanben", "lianzai", "class/",
                       "type/", "shuku", "book/", "list/", "vod/type",
-                      "channel", "genre", "tag/")
+                      "channel", "genre", "tag/", "/all/", "/all")
 
         def collect_links(page_root, page_url):
+            from collections import Counter
+            templates = Counter()
+            for d in page_root.iter_all():
+                if d.tag == "a" and d.attrs.get("href"):
+                    h = urljoin(page_url, d.attrs["href"])
+                    templates[re.sub(r"\d+", "#",
+                                     urlparse(h).path)] += 1
             for d in page_root.iter_all():
                 if d.tag != "a" or not d.attrs.get("href"):
                     continue
@@ -2337,7 +2344,12 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                 # 源库分类词库命中（标题与词库完全一致或包含）
                 lex = category_lexicon()
                 if title in lex or any(
-                        w in title for w in lex if len(w) >= 3):
+                        w in title for w in lex if len(w) >= 2):
+                    score += 3
+                tmpl = re.sub(r"\d+", "#", urlparse(href).path)
+                if templates.get(tmpl, 0) >= 5 and \
+                        "/novel" not in href and \
+                        not re.search(r"/(view|read|detail)", href):
                     score += 3
                 if score == 0:
                     continue
@@ -2381,27 +2393,36 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                         for a in x.iter_all()))
                     avg = sum(len(x.text()) for x in items) / len(items)
                     detail = sum(1 for x in items if any(
-                        a.tag == "a" and "detail" in
-                        (a.attrs.get("href") or "")
+                        a.tag == "a" and any(
+                            k in (a.attrs.get("href") or "")
+                            for k in ("detail", "book", "read",
+                                      "novel", "vod", "chapter"))
                         for a in x.iter_all()))
                     return detail * 100 + link_items * 10 + \
                         min(avg, 200) / 10
                 e_cands.sort(key=e_score, reverse=True)
-                node, tag, cls, items = e_cands[0]
-                if len(items) < 5:
+                # 逐个候选试，取第一个像书籍列表的
+                # （标签云/导航列表排前面时不整页放弃）
+                picked = None
+                for cand in e_cands[:6]:
+                    _n, _t, _c, _items = cand
+                    if len(_items) < 5:
+                        continue
+                    detail_n = sum(1 for x in _items if any(
+                        a.tag == "a" and any(
+                            k in (a.attrs.get("href") or "")
+                            for k in ("detail", "book", "read",
+                                      "chapter", "vod", "novel"))
+                        for a in x.iter_all()))
+                    avg_len = sum(len(x.text())
+                                  for x in _items) / len(_items)
+                    if detail_n == 0 and avg_len < 25:
+                        continue
+                    picked = cand
+                    break
+                if not picked:
                     continue
-                # 排除导航菜单类页面：条目无详情链接且文本很短
-                detail_n = sum(1 for x in items if any(
-                    a.tag == "a" and any(k in (a.attrs.get("href")
-                                               or "") for k in
-                                         ("detail", "book", "read",
-                                          "chapter", "vod"))
-                    for a in x.iter_all()) or
-                    (x.tag == "a" and "detail" in
-                     (x.attrs.get("href") or "")))
-                avg_len = sum(len(x.text()) for x in items) / len(items)
-                if detail_n == 0 and avg_len < 25:
-                    continue
+                node, tag, cls, items = picked
                 entries.append({"title": title, "url": href})
                 if not explore_rules.get("bookList"):
                     bl = f"{_rule_for(node, e_root)}@" + \
@@ -3592,7 +3613,7 @@ class SourcePanel(tk.Frame):
         self.tree_wrap.pack(fill="both", expand=True, padx=12, pady=6)
         self.tree.bind("<Double-1>", lambda e: self.edit_selected())
         self.tree.bind("<Button-1>", self._tree_click)
-        self.tree.bind("<Button-3>", self._tree_menu)
+        self.tree.bind("<ButtonPress-3>", self._tree_menu)
         self.tree.bind("<Control-a>", self._select_all)
         self.tree.bind("<Control-A>", self._select_all)
         for key, title in cols:
@@ -3814,22 +3835,35 @@ class SourcePanel(tk.Frame):
         iid = self.tree.identify_row(e.y)
         if not iid:
             return
-        if iid not in self.tree.selection():
+        sel = self.tree.selection()
+        if iid not in sel:
             self.tree.selection_set(iid)
+            sel = (iid,)
         idx = self.visible[int(iid)]
         src = self.sources[idx]
         menu = tk.Menu(self.tree, tearoff=0, bg=BG_PANEL, fg=TEXT,
                        activebackground=SEL_BG, activeforeground=TEXT)
-        menu.add_command(
-            label="在浏览器打开书源网址",
-            command=lambda: __import__("webbrowser").open(
-                (src.get("bookSourceUrl") or "").split("#")[0]))
-        menu.add_command(label="编辑书源",
-                         command=lambda: self.edit_selected())
-        menu.add_command(label="调试源",
-                         command=lambda: self.app.debug_dialog(src))
-        menu.add_command(label="检验选中",
-                         command=lambda: self.start_test(True))
+        if len(sel) > 1:
+            menu.add_command(
+                label=f"检验选中（{len(sel)}个）",
+                command=lambda: self.start_test(True))
+            menu.add_command(
+                label=f"删除选中（{len(sel)}个）",
+                command=self.delete_selected)
+        else:
+            menu.add_command(
+                label="在浏览器打开书源网址",
+                command=lambda: __import__("webbrowser").open(
+                    (src.get("bookSourceUrl") or "").split("#")[0]))
+            menu.add_command(label="编辑书源",
+                             command=lambda: self.edit_selected())
+            menu.add_command(label="调试源",
+                             command=lambda: self.app.debug_dialog(src))
+            menu.add_command(label="检验源",
+                             command=lambda: self.start_test(True))
+            menu.add_separator()
+            menu.add_command(label="删除源",
+                             command=self.delete_selected)
         menu.tk_popup(e.x_root, e.y_root)
 
     def _select_all(self, e=None):
@@ -4674,10 +4708,14 @@ class App:
             if f"type{t}" in counts:
                 counts[f"type{t}"] += 1
         for key, card in self.stat_cards.items():
-            card.config(text=str(counts.get(key, 0)))
+            n = counts.get(key, 0)
+            card.config(text=str(n))
             card.set_active(panel.stat_filter is None
                             if key == "total"
                             else panel.stat_filter == key)
+            card.pack_forget()
+            if key == "total" or n > 0:
+                card.pack(side="left", padx=(0, 10))
 
     # ---------- 数据 ----------
     def save_library(self):
