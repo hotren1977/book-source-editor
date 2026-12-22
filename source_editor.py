@@ -1735,6 +1735,43 @@ def _item_field_rule(item, keywords, attr="text"):
 
 
 
+_LEXICON_CACHE = None
+
+
+def category_lexicon():
+    """从现有源库的发现页分类标题提取分类词库，提高识别率。
+    出现>=3次的标题（去装饰符号）作为分类词。"""
+    global _LEXICON_CACHE
+    if _LEXICON_CACHE is not None:
+        return _LEXICON_CACHE
+    words = set()
+    try:
+        from collections import Counter
+        cnt = Counter()
+        lib = load_json_file(LIB_PATH, {})
+        for src in lib.get("sources", []):
+            raw = src.get("exploreUrl") or ""
+            titles = []
+            try:
+                e = json.loads(raw)
+                if isinstance(e, list):
+                    titles = [x.get("title") or x.get("name") or ""
+                              for x in e if isinstance(x, dict)]
+            except Exception:
+                titles = [ln.split("::")[0]
+                          for ln in raw.splitlines() if "::" in ln]
+            for t in titles:
+                t = re.sub(r"[\s·•|/\\\-—_【】\[\]()（）:：]+", "",
+                           str(t)).strip()
+                if 2 <= len(t) <= 8:
+                    cnt[t] += 1
+        words = {t for t, n in cnt.items() if n >= 3}
+    except Exception:
+        pass
+    _LEXICON_CACHE = words
+    return words
+
+
 def debug_source(src, keyword="我的", log=print, timeout=20):
     """本地调试源：搜索→详情→目录→正文 全链路，逐步输出结果。
     规则含JS时用QuickJS引擎执行搜索（同有效性检验）。"""
@@ -2297,6 +2334,11 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                     score += 2
                 if any(k in title for k in genre_words):
                     score += 2
+                # 源库分类词库命中（标题与词库完全一致或包含）
+                lex = category_lexicon()
+                if title in lex or any(
+                        w in title for w in lex if len(w) >= 3):
+                    score += 3
                 if score == 0:
                     continue
                 seen.add(href)
@@ -2314,10 +2356,14 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                 log(f"发现页二级展开：{hub}")
             except Exception:
                 pass
+        if hub:
+            # 书库/分类总页本身不是分类，不占发现名额
+            nav = [x for x in nav
+                   if x[2].rstrip("/") != hub.rstrip("/")]
         nav.sort(key=lambda x: -x[0])
         entries = []
-        for _score, title, href in nav[:24]:
-            if len(entries) >= 20:
+        for _score, title, href in nav[:36]:
+            if len(entries) >= 30:
                 break
             try:
                 e_status, e_html, e_final = fetch(

@@ -42,8 +42,10 @@ jobs:
           pip3 install requests pycryptodome quickjs pyinstaller
 
       - name: Build with PyInstaller
+        # onedir 而非 onefile：UOS 安全策略常禁 /tmp 执行，
+        # onefile 解压到 /tmp 会静默失败（双击没反应）
         run: >
-          pyinstaller --onefile --windowed --name SourceEditor
+          pyinstaller --onedir --name SourceEditor
           source_editor.py
 
       - name: Package deb
@@ -53,9 +55,18 @@ jobs:
           [ "$GITHUB_REF_TYPE" = "tag" ] || VERSION="0.1.0"
           mkdir -p pkg/DEBIAN pkg/usr/bin \
             pkg/usr/share/applications pkg/opt/source-editor
-          cp dist/SourceEditor pkg/opt/source-editor/
+          cp -r dist/SourceEditor/. pkg/opt/source-editor/
           chmod +x pkg/opt/source-editor/SourceEditor
-          ln -s /opt/source-editor/SourceEditor pkg/usr/bin/source-editor
+          # 启动包装：错误写日志，TMPDIR 指到用户缓存目录
+          cat > pkg/usr/bin/source-editor <<'WRAP'
+          #!/bin/sh
+          mkdir -p "$HOME/.cache/source-editor" \
+            "$HOME/.local/share/source-editor"
+          export TMPDIR="$HOME/.cache/source-editor"
+          exec /opt/source-editor/SourceEditor "$@" \
+            >>"$HOME/.local/share/source-editor/error.log" 2>&1
+          WRAP
+          chmod +x pkg/usr/bin/source-editor
           cat > pkg/DEBIAN/control <<CTRL
           Package: source-editor
           Version: ${VERSION}
@@ -68,7 +79,7 @@ jobs:
           cat > pkg/usr/share/applications/source-editor.desktop <<DESK
           [Desktop Entry]
           Name=阅读书源编辑器
-          Exec=/opt/source-editor/SourceEditor
+          Exec=/usr/bin/source-editor
           Icon=accessories-text-editor
           Type=Application
           Categories=Utility;
