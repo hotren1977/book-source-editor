@@ -148,19 +148,70 @@ def save_settings(settings):
 
 
 # ---------------- 书源数据 ----------------
+def _as_str(v):
+    """任意值转字符串：None->''，list/tuple逗号拼接，其余str()。"""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (list, tuple)):
+        return ",".join(_as_str(x) for x in v if _as_str(x))
+    return str(v)
+
+
+def _source_type(src):
+    """bookSourceType归一为int：字符串数字/'2'、float都认，异常回0。"""
+    v = src.get("bookSourceType", 0) if isinstance(src, dict) else 0
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int):
+        return v
+    try:
+        return int(float(str(v).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
 def norm_url(u):
-    u = (u or "").strip()
+    """查重用URL规范化：保留#标记（同站多源靠它区分）、去掉默认端口、
+    query参数排序；路径大小写保留（不同路径不误判）。"""
+    u = _as_str(u).strip()
+    if not u:
+        return ""
     p = urlparse(u)
     if p.scheme and p.netloc:
+        scheme = p.scheme.lower()
+        host = (p.hostname or "").lower()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = p.port
+        except ValueError:
+            port = None
+        if (scheme, port) in (("http", 80), ("https", 443)):
+            port = None
+        auth = ""
+        if p.username:
+            auth = p.username + (f":{p.password}" if p.password
+                                 else "") + "@"
+        netloc = auth + host + (f":{port}" if port else "")
         path = p.path.rstrip("/") or "/"
-        return f"{p.scheme.lower()}://{p.netloc.lower()}{path}" + \
-            (f"?{p.query}" if p.query else "")
+        query = ""
+        if p.query:
+            pairs = sorted(p.query.split("&"))
+            query = "?" + "&".join(pairs)
+        frag = f"#{p.fragment}" if p.fragment else ""
+        return f"{scheme}://{netloc}{path}{query}{frag}"
     return u.rstrip("/").lower()
 
 
 def flag_on(src, field):
-    """启用类字段：缺省视为开启（enabledSearch等旧源可能没有）。"""
-    return src.get(field, True) is not False
+    """启用类字段：缺省视为开启（enabledSearch等旧源可能没有）；
+    0/"false"/"0" 等非布尔写法也认作关闭，与编辑框勾选一致。"""
+    v = src.get(field, True)
+    if isinstance(v, str):
+        return v.strip().lower() not in ("false", "0", "no")
+    return v is not False and v != 0
 
 
 FLAG_FIELDS = {"enabled": "enabled", "explore": "enabledExplore",
@@ -168,14 +219,14 @@ FLAG_FIELDS = {"enabled": "enabled", "explore": "enabledExplore",
 
 
 def groups_of(src):
-    g = src.get("bookSourceGroup") or ""
+    g = _as_str(src.get("bookSourceGroup"))
     parts = [x.strip() for x in re.split(r"[,;，；]", g) if x.strip()]
     return parts or ["未分组"]
 
 
 def src_key(src):
     return norm_url(src.get("bookSourceUrl")) + "|" + \
-        (src.get("bookSourceName") or "")
+        _as_str(src.get("bookSourceName"))
 
 
 def parse_sources_text(text):
@@ -186,17 +237,47 @@ def parse_sources_text(text):
     except json.JSONDecodeError:
         # 部分源站JSON字符串里含裸控制字符，宽松解析
         data = json.loads(text, strict=False)
-    if isinstance(data, dict):
-        # 兼容 {"sources":[...]} 之类包装
-        for k in ("sources", "bookSources", "data", "list"):
-            if isinstance(data.get(k), list):
-                data = data[k]
-                break
-        else:
+    # 兼容 {"sources":[...]} / {"data":{"sources":[...]}} 等包装，
+    # 顶层是数字/null/字符串等非书源结构时返回空，不抛错
+    for _ in range(5):
+        if not isinstance(data, dict):
+            break
+        if data.get("bookSourceUrl"):
+            # 本身就是单个书源（哪怕带 data/list 等未知字段）不拆包装
             data = [data]
+            break
+        inner = None
+        for k in ("sources", "bookSources", "data", "list"):
+            if isinstance(data.get(k), (list, dict)):
+                inner = data[k]
+                break
+        if inner is None:
+            data = [data]
+            break
+        data = inner
+    if not isinstance(data, list):
+        return []
     out = []
     for x in data:
-        if isinstance(x, dict) and x.get("bookSourceUrl"):
+        if isinstance(x, dict) and x.get("bookSourceUrl") not in \
+                (None, ""):
+            # 字段类型异常时归一，避免下游崩溃（数字URL/字符串类型等）
+            if not isinstance(x["bookSourceUrl"], str):
+                if isinstance(x["bookSourceUrl"],
+                              (list, dict, bool)):
+                    continue
+                x["bookSourceUrl"] = str(x["bookSourceUrl"])
+            x["bookSourceUrl"] = x["bookSourceUrl"].strip()
+            if not x["bookSourceUrl"]:
+                continue    # 纯空格URL等于没有URL
+            if "bookSourceName" in x and \
+                    not isinstance(x["bookSourceName"], str):
+                x["bookSourceName"] = _as_str(x["bookSourceName"])
+            if "bookSourceGroup" in x and \
+                    not isinstance(x["bookSourceGroup"], str):
+                x["bookSourceGroup"] = _as_str(x["bookSourceGroup"])
+            if "bookSourceType" in x:
+                x["bookSourceType"] = _source_type(x)
             # 旧格式规则可能是JSON字符串，转成对象以便编辑，导出仍是对象
             for g in ("ruleSearch", "ruleExplore", "ruleBookInfo",
                       "ruleToc", "ruleContent", "ruleReview"):
@@ -214,7 +295,11 @@ def dup_map(sources):
     """返回 {idx: 重复组key}，同 bookSourceUrl 规范化后相同即重复。"""
     seen, dups = {}, {}
     for i, s in enumerate(sources):
+        if not isinstance(s, dict):
+            continue
         k = norm_url(s.get("bookSourceUrl"))
+        if not k:
+            continue    # 空URL不互判重复
         if k in seen:
             dups[i] = k
             dups[seen[k]] = k
@@ -240,9 +325,20 @@ def _read_limited(chunks, max_bytes, deadline):
     return b"".join(buf)[:max_bytes]
 
 
+class FetchResult(tuple):
+    """(status, text, final_url) 三元组，另带 .charset（探测到的编码，
+    含仅HTTP头声明的情况）。现有三元解包调用方不受影响。"""
+
+    def __new__(cls, status, text, final, charset=None):
+        self = super().__new__(cls, (status, text, final))
+        self.charset = charset
+        return self
+
+
 def fetch(url, method="GET", body=None, headers=None, charset=None,
           timeout=15, session=None, max_bytes=32 * 1024 * 1024):
-    """返回 (status, text, final_url)。charset 为空时自动探测。"""
+    """返回 FetchResult(status, text, final_url)，.charset 为探测编码。
+    charset 为空时自动探测（HTTP头 -> meta -> utf-8/gbk兜底）。"""
     hdrs = {"User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/json,*/*"}
     if headers:
@@ -317,20 +413,31 @@ def fetch(url, method="GET", body=None, headers=None, charset=None,
             status, final = e.code, url
             ctype = e.headers.get("Content-Type", "") if e.headers else ""
     enc = charset
+    declared = bool(enc)
     if not enc:
         m = re.search(r"charset=([\w-]+)", ctype or "", re.I)
         enc = m.group(1) if m else None
+        declared = bool(enc)
     if not enc:
         m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)",
                       raw[:65536], re.I)
-        enc = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+        enc = m.group(1).decode("ascii", "ignore") if m else None
+        declared = bool(enc)
+    if not enc:
+        enc = "utf-8"
     if enc.lower() in ("gb2312", "gbk", "gb18030"):
         enc = "gb18030"
     try:
         text = raw.decode(enc, "replace")
     except (LookupError, UnicodeDecodeError):
         text = raw.decode("utf-8", "replace")
-    return status, text, final
+        enc = "utf-8"
+    if not declared and "\ufffd" in text:
+        # 无任何charset声明且utf-8解码出替换符：多半是GBK站，试gb18030
+        alt = raw.decode("gb18030", "replace")
+        if alt.count("\ufffd") < text.count("\ufffd"):
+            text, enc = alt, "gb18030"
+    return FetchResult(status, text, final, enc)
 
 
 # ---------------- 迷你DOM与规则求值（Default/CSS/JSONPath子集） ----------------
@@ -427,24 +534,42 @@ def parse_dom(html):
 
 
 def _pick(nodes, spec):
-    """索引规格：.0 / .-1 / .1:3 / !0（排除）等，返回筛选后列表。"""
+    """索引规格：.0 / .-1 / .1:3 / !0（排除）/ [0,2]索引表 / [-1]。"""
     if not spec:
         return nodes
-    spec = spec.lstrip(".")
+    spec = spec.strip()
+    if spec.startswith("[") and spec.endswith("]"):
+        spec = spec[1:-1].strip()
+    else:
+        spec = spec.lstrip(".")
     if spec.startswith("!"):
         excl = set()
-        for part in spec[1:].split(":"):
+        for part in re.split(r"[:,]", spec[1:]):
             try:
                 excl.add(int(part) % max(1, len(nodes)))
             except ValueError:
                 pass
         return [n for i, n in enumerate(nodes) if i not in excl]
+    if "," in spec:
+        out = []
+        for part in spec.split(","):
+            try:
+                i = int(part.strip())
+            except ValueError:
+                continue
+            if -len(nodes) <= i < len(nodes):
+                out.append(nodes[i])
+        return out
     if ":" in spec:
         a, _, b = spec.partition(":")
+        a, _, step = a.partition(":") if b.count(":") else (a, "", "")
+        parts = spec.split(":")
         try:
-            lo = int(a) if a not in ("", "-") else None
-            hi = int(b) if b not in ("", "-") else None
-            return nodes[lo:hi]
+            vals = [int(x) if x not in ("", "-", "+") else None
+                    for x in parts[:3]]
+            while len(vals) < 3:
+                vals.append(None)
+            return nodes[vals[0]:vals[1]:vals[2]]
         except ValueError:
             return nodes
     try:
@@ -454,11 +579,110 @@ def _pick(nodes, spec):
         return nodes
 
 
+def _doc_order(nodes):
+    """按文档顺序排序并去重（逗号并集/&&并集用）。"""
+    seen, uniq = set(), []
+    for n in nodes:
+        if id(n) not in seen:
+            seen.add(id(n))
+            uniq.append(n)
+    if len(uniq) < 2:
+        return uniq
+    root = uniq[0]
+    while root.parent is not None:
+        root = root.parent
+    order = {id(n): i for i, n in enumerate(root.iter_all())}
+    if all(id(n) in order for n in uniq):
+        uniq.sort(key=lambda n: order[id(n)])
+    return uniq
+
+
+def _nth_match(pos, expr):
+    """pos为1基兄弟位置，expr为nth-child表达式。"""
+    expr = expr.strip().lower().replace(" ", "")
+    if expr == "odd":
+        return pos % 2 == 1
+    if expr == "even":
+        return pos % 2 == 0
+    if re.fullmatch(r"[+-]?\d+", expr):
+        return pos == int(expr)
+    m = re.fullmatch(r"([+-]?\d*)n([+-]\d+)?", expr)
+    if not m:
+        return False
+    a_s, b_s = m.groups()
+    a = 1 if a_s in ("", "+") else -1 if a_s == "-" else int(a_s)
+    b = int(b_s) if b_s else 0
+    if a == 0:
+        return pos == b
+    diff = pos - b
+    return diff % a == 0 and diff // a >= 0
+
+
+def _attr_match(actual, op, want, ci=False):
+    if actual is None:
+        return False
+    if op is None:
+        return True
+    a, w = (actual.lower(), want.lower()) if ci else (actual, want)
+    if op == "=":
+        return a == w
+    if op == "~=":
+        return w != "" and w in a.split()
+    if op == "|=":
+        return a == w or a.startswith(w + "-")
+    if op == "^=":
+        return w != "" and a.startswith(w)
+    if op == "$=":
+        return w != "" and a.endswith(w)
+    if op == "*=":
+        return w != "" and w in a
+    return False
+
+
+def _split_top(text, sep):
+    """按顶层分隔符切分（不拆 []() 与引号内）。"""
+    parts, depth, quote, cur, i = [], 0, None, "", 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            cur += ch
+            i += 1
+            continue
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth = max(0, depth - 1)
+        if depth == 0 and text.startswith(sep, i):
+            parts.append(cur)
+            cur = ""
+            i += len(sep)
+            continue
+        cur += ch
+        i += 1
+    parts.append(cur)
+    return parts
+
+
 def _select_segment(nodes, seg):
     """一个Default/CSS选择段，返回新节点列表。"""
     seg = seg.strip()
     if not seg:
         return nodes
+    # CSS逗号并集（顶层逗号）
+    if "," in seg and not re.match(r"^(class|id|tag|text)\.", seg):
+        parts = [x.strip() for x in _split_top(seg, ",") if x.strip()]
+        if len(parts) > 1:
+            out = []
+            for part in parts:
+                out.extend(_select_segment(nodes, part))
+            return _doc_order(out)
     out = []
     if seg == "children":
         for n in nodes:
@@ -467,9 +691,9 @@ def _select_segment(nodes, seg):
     m = re.match(r"^(class|id|tag|text)\.(.+)$", seg)
     if m and not seg.startswith("@"):
         kind, rest = m.groups()
-        # class.a b c!0 / class.a.1 / class.a[0:4] 等写法
+        # class.a b c!0 / class.a.1 / class.a[-1] / tag.li[0,2] 等
         spec = ""
-        sm = re.search(r"(\[\d*:\d*\]|[.!:][-\d:]+)$", rest)
+        sm = re.search(r"(\[[-\d,:]+\]|[.!:][-\d:]+)$", rest)
         if sm:
             spec, rest = sm.group(1), rest[:sm.start()]
         names = rest.split()
@@ -493,60 +717,75 @@ def _select_segment(nodes, seg):
                             not any(name in c.text()
                                     for c in d.children):
                         found.append(d)
-                if spec.startswith("["):
-                    lo, _, hi = spec[1:-1].partition(":")
-                    found = found[int(lo) if lo else None:
-                                  int(hi) if hi else None]
-                    out.extend(found)
-                else:
-                    out.extend(_pick(found, spec))
+                out.extend(_pick(found, spec))
             return out
-    # CSS子集：tag/.cls(可多个)/#id/[attr]/空格后代/>子级/:nth-child
+    # CSS子集：tag/*/ .cls/#id/[attr算子]/后代/>子级/+相邻/~兄弟/
+    # :nth-child/:first-child/:not/:has/:contains，逗号并集在上处理
     seg = re.sub(r"\s*>\s*", " > ", seg)
-    # +兄弟组合符，但不拆 :nth-child(n+1) 括号内的+
     seg = re.sub(r"\s*\+\s*(?![^()]*\))", " + ", seg)
+    seg = re.sub(r"\s*~\s*(?![^\[]*\])", " ~ ", seg)
     cur = nodes
-    child_only = sibling = False
+    combinator = " "
     for part in seg.split():
-        if part == ">":
-            child_only = True
+        if part in (">", "+", "~"):
+            combinator = part
             continue
-        if part == "+":
-            sibling = True
-            continue
-        part = part.split(",")[0]
-        nth = not_sel = has_sel = None
-        nm = re.search(r":nth-child\(([^)]+)\)|:first-child"
-                       r"|:last-child", part)
-        if nm:
-            nth = nm.group(0)
+        pseudos = []
+
+        def _grab(pat, part=part):
+            mm = re.search(pat, part)
+            return mm
+
+        # 逐个摘伪类（:not/:has/:contains内容可含空格时已被split拆开，
+        # 这里只处理无空格写法，与既有行为一致）
+        while True:
+            nm = re.search(r":(nth-child|nth-last-child|nth-of-type|"
+                           r"nth-last-of-type)\(([^)]+)\)"
+                           r"|:(first-child|last-child|first-of-type|"
+                           r"last-of-type|only-child)"
+                           r"|:(not|has|contains|matches)\(([^)]*)\)",
+                           part)
+            if not nm:
+                break
+            pseudos.append(nm.group(0))
             part = part[:nm.start()] + part[nm.end():]
-        nm = re.search(r":not\(([^)]+)\)", part)
-        if nm:
-            not_sel = nm.group(1)
-            part = part[:nm.start()] + part[nm.end():]
-        nm = re.search(r":has\(([^)]+)\)", part)
-        if nm:
-            has_sel = nm.group(1)
-            part = part[:nm.start()] + part[nm.end():]
-        mm = re.match(r"^([a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)"
-                      r"(\[[^\]]+\])?((?:[.!:][-\d:]+)?)$", part)
+        mm = re.match(r"^([a-zA-Z][\w-]*|\*)?((?:[.#][\w-]+)*)"
+                      r"((?:\[[^\]]+\])*)((?:[.!:][-\d:]+)?)$", part)
         if not mm:
             return []
-        tag, clsids, attr, spec = mm.groups()
+        tag, clsids, attrs, spec = mm.groups()
+        # p.0 / a.-1 / .blue.0：末尾纯数字class段实为索引
+        cm = re.match(r"^(.*)\.(-?\d+)$", clsids or "")
+        if cm and not spec:
+            clsids, spec = cm.group(1), "." + cm.group(2)
+        attr_conds = []
+        for am in re.finditer(
+                r"\[([\w-]+)(?:\s*([~|^$*]?=)\s*"
+                r"(\"[^\"]*\"|'[^']*'|[^\]]*?)(?:\s+([isIS]))?)?\]",
+                attrs or ""):
+            k, op, v, flag = am.groups()
+            if v is not None:
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+            attr_conds.append((k.lower(), op, v or "",
+                               (flag or "").lower() == "i"))
         nxt = []
         for n in cur:
-            if sibling and n.parent is not None:
+            if combinator == "+" and n.parent is not None:
                 sibs = n.parent.children
                 i = sibs.index(n)
                 pool = sibs[i + 1:i + 2]
-            elif child_only:
+            elif combinator == "~" and n.parent is not None:
+                sibs = n.parent.children
+                pool = sibs[sibs.index(n) + 1:]
+            elif combinator == ">":
                 pool = n.children
             else:
                 pool = [d for d in n.iter_all() if d is not n]
             found = []
             for d in pool:
-                if tag and d.tag != tag.lower():
+                if tag and tag != "*" and d.tag != tag.lower():
                     continue
                 ok = True
                 for c in re.findall(r"([.#])([\w-]+)", clsids or ""):
@@ -556,95 +795,293 @@ def _select_segment(nodes, seg):
                         ok = False
                 if not ok:
                     continue
-                if attr:
-                    am = re.match(r"\[([\w-]+)(?:[*^$]?=[\"']?"
-                                  r"([^\"'\]]*)[\"']?)?\]", attr)
-                    if am:
-                        k, v = am.groups()
-                        if k not in d.attrs:
-                            continue
-                        if v and v not in d.attrs.get(k, ""):
-                            continue
+                if any(not _attr_match(d.attrs.get(k), op, v, ci)
+                       for k, op, v, ci in attr_conds):
+                    continue
                 found.append(d)
-            if not_sel:
-                bad = set()
-                for d in found:
-                    bad.update(id(x) for x in
-                               _select_segment([d.parent or d],
-                                               not_sel))
-                found = [d for d in found if id(d) not in bad]
-            if has_sel:
-                found = [d for d in found
-                         if _select_segment([d], has_sel)]
-            if nth:
-                if nth == ":first-child":
-                    found = found[:1]
-                elif nth == ":last-child":
-                    found = found[-1:]
+            for pseudo in pseudos:
+                if pseudo.startswith(":not("):
+                    inner = pseudo[5:-1]
+                    bad = set()
+                    for d in found:
+                        scope = d.parent if d.parent is not None else d
+                        bad.update(id(x) for x in
+                                   _select_segment([scope], inner))
+                    found = [d for d in found if id(d) not in bad]
+                elif pseudo.startswith(":has("):
+                    inner = pseudo[5:-1]
+                    found = [d for d in found
+                             if _select_segment([d], inner)]
+                elif pseudo.startswith(":contains("):
+                    inner = pseudo[10:-1].strip("\"'")
+                    found = [d for d in found if inner in d.text()]
+                elif pseudo.startswith(":matches("):
+                    inner = pseudo[9:-1].strip("\"'")
+                    try:
+                        rx = re.compile(inner)
+                        found = [d for d in found
+                                 if rx.search(d.text().strip())]
+                    except re.error:
+                        found = []
                 else:
-                    expr = re.search(r"\(([^)]+)\)", nth).group(1)
-                    if expr.isdigit():
-                        i = int(expr) - 1
-                        found = found[i:i + 1]
-                    elif expr in ("odd", "even"):
-                        found = found[0::2] if expr == "odd" \
-                            else found[1::2]
-                    else:
-                        mm2 = re.match(r"(\d*)n(?:\+(\d+))?", expr)
-                        if mm2:
-                            a = int(mm2.group(1) or 1)
-                            b = int(mm2.group(2) or 0)
-                            found = [d for i, d in enumerate(found, 1)
-                                     if i >= b and (i - b) % a == 0]
+                    # 位置伪类按真实兄弟位置判定
+                    kept = []
+                    for d in found:
+                        sibs = d.parent.children if d.parent else [d]
+                        pos = sibs.index(d) + 1
+                        same = [x for x in sibs if x.tag == d.tag]
+                        tpos = same.index(d) + 1
+                        if pseudo == ":first-child" and pos == 1:
+                            kept.append(d)
+                        elif pseudo == ":last-child" and \
+                                pos == len(sibs):
+                            kept.append(d)
+                        elif pseudo == ":only-child" and \
+                                len(sibs) == 1:
+                            kept.append(d)
+                        elif pseudo == ":first-of-type" and tpos == 1:
+                            kept.append(d)
+                        elif pseudo == ":last-of-type" and \
+                                tpos == len(same):
+                            kept.append(d)
+                        elif pseudo.startswith(":nth-child(") and \
+                                _nth_match(pos, pseudo[11:-1]):
+                            kept.append(d)
+                        elif pseudo.startswith(":nth-last-child(") and \
+                                _nth_match(len(sibs) - pos + 1,
+                                           pseudo[16:-1]):
+                            kept.append(d)
+                        elif pseudo.startswith(":nth-of-type(") and \
+                                _nth_match(tpos, pseudo[13:-1]):
+                            kept.append(d)
+                        elif pseudo.startswith(":nth-last-of-type(") \
+                                and _nth_match(len(same) - tpos + 1,
+                                               pseudo[18:-1]):
+                            kept.append(d)
+                    found = kept
             nxt.extend(_pick(found, spec))
-        cur = nxt
-        child_only = sibling = False
+        cur = _doc_order(nxt) if combinator == " " else nxt
+        combinator = " "
         if not cur:
             break
     return cur
+
+
+def _own_text(node):
+    return "".join(x for x in node.content if isinstance(x, str))
+
+
+def _xpath_pred_ok(node, pred):
+    """单个XPath谓词（不含位置谓词）判定，支持 and/or/not。"""
+    pred = pred.strip()
+    for part in _split_top(pred, " or "):
+        if part.strip() != pred:
+            if any(_xpath_pred_ok(node, x)
+                   for x in _split_top(pred, " or ")):
+                return True
+            return False
+        break
+    parts = _split_top(pred, " and ")
+    if len(parts) > 1:
+        return all(_xpath_pred_ok(node, x) for x in parts)
+    if pred.startswith("not(") and pred.endswith(")"):
+        return not _xpath_pred_ok(node, pred[4:-1])
+    m = re.fullmatch(r"@([\w-]+)\s*=\s*[\"']([^\"']*)[\"']", pred)
+    if m:
+        return node.attrs.get(m.group(1)) == m.group(2)
+    m = re.fullmatch(r"@([\w-]+)", pred)
+    if m:
+        return m.group(1) in node.attrs
+    m = re.fullmatch(r"contains\(@([\w-]+),\s*[\"']([^\"']*)[\"']\)",
+                     pred)
+    if m:
+        return m.group(2) in node.attrs.get(m.group(1), "")
+    m = re.fullmatch(r"starts-with\(@([\w-]+),\s*[\"']([^\"']*)[\"']\)",
+                     pred)
+    if m:
+        return node.attrs.get(m.group(1), "").startswith(m.group(2))
+    m = re.fullmatch(r"text\(\)\s*=\s*[\"']([^\"']*)[\"']", pred)
+    if m:
+        own = re.sub(r"\s+", " ", _own_text(node)).strip()
+        full = re.sub(r"\s+", " ", node.text()).strip()
+        return m.group(1) in (own, full)
+    m = re.fullmatch(r"contains\(text\(\),\s*[\"']([^\"']*)[\"']\)",
+                     pred)
+    if m:
+        return m.group(1) in _own_text(node) or \
+            m.group(1) in node.text()
+    m = re.fullmatch(r"(?:normalize-space\(\)|\.)\s*=\s*"
+                     r"[\"']([^\"']*)[\"']", pred)
+    if m:
+        return re.sub(r"\s+", " ", node.text()).strip() == m.group(1)
+    m = re.fullmatch(r"contains\((?:normalize-space\(\)|\.),\s*"
+                     r"[\"']([^\"']*)[\"']\)", pred)
+    if m:
+        return m.group(1) in node.text()
+    return True    # 不认识的谓词不误杀
 
 
 def _xpath_elements(root, rule):
-    """XPath子集：//tag[@attr='v']//tag2[n]/tag3 等。"""
+    """XPath子集：//tag[@attr='v'][text()='x']//tag2[n]/tag3、
+    following-sibling::tag 等。"""
     rule = rule.strip()
-    if rule.startswith("@XPath:") or rule.startswith("@xpath:"):
+    if rule.lower().startswith(("@xpath:",)):
         rule = rule[7:]
-    steps = re.findall(r"(//|/)([^/]+)", rule)
+    # 按 / 与 // 切步（不拆谓词括号内）
+    steps, depth, quote, cur, axis, i = [], 0, None, "", None, 0
+    while i < len(rule):
+        ch = rule[i]
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            cur += ch
+            i += 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        if ch == "/" and depth == 0:
+            if cur.strip():
+                steps.append((axis or "/", cur.strip()))
+            if rule.startswith("//", i):
+                axis, i = "//", i + 2
+            else:
+                axis, i = "/", i + 1
+            cur = ""
+            continue
+        cur += ch
+        i += 1
+    if cur.strip():
+        steps.append((axis or "/", cur.strip()))
     if not steps:
         return []
-    cur = [root]
+    cur_nodes = [root]
     for axis, step in steps:
         step = step.strip()
-        m = re.match(r"^([\w*.-]+)(?:\[(.+)\])?$", step)
+        if step in (".", ""):
+            continue
+        if step == "..":
+            cur_nodes = _doc_order(
+                [n.parent for n in cur_nodes if n.parent])
+            continue
+        # 轴：following-sibling:: / preceding-sibling:: / parent::
+        step_axis = axis
+        am = re.match(r"^([\w-]+)::(.+)$", step)
+        if am:
+            step_axis, step = am.group(1), am.group(2)
+        m = re.match(r"^([\w*.-]+)((?:\[[^\]]*\])*)$", step)
         if not m:
             return []
-        tag, pred = m.groups()
+        tag, pred_text = m.groups()
+        preds = re.findall(r"\[([^\]]*)\]", pred_text or "")
         nxt = []
-        for n in cur:
-            pool = [d for d in n.iter_all() if d is not n] \
-                if axis == "//" else n.children
+        for n in cur_nodes:
+            if step_axis == "//":
+                pool = [d for d in n.iter_all() if d is not n]
+            elif step_axis == "following-sibling":
+                sibs = n.parent.children if n.parent else []
+                pool = sibs[sibs.index(n) + 1:] if n in sibs else []
+            elif step_axis == "preceding-sibling":
+                sibs = n.parent.children if n.parent else []
+                pool = sibs[:sibs.index(n)] if n in sibs else []
+            elif step_axis == "parent":
+                pool = [n.parent] if n.parent else []
+            elif step_axis == "descendant":
+                pool = [d for d in n.iter_all() if d is not n]
+            elif step_axis == "child":
+                pool = n.children
+            else:
+                pool = n.children
             found = [d for d in pool
                      if tag == "*" or d.tag == tag.lower()]
-            if pred:
-                pm = re.match(r"@([\w-]+)\s*=\s*[\"']([^\"']*)[\"']",
-                              pred)
-                cm = re.match(r"contains\(@([\w-]+),\s*[\"']"
-                              r"([^\"']*)[\"']\)", pred)
-                if pm:
+            for pred in preds:
+                pred = pred.strip()
+                if pred.isdigit() or pred == "last()" or \
+                        re.fullmatch(r"position\(\)\s*=\s*\d+", pred):
+                    # 位置谓词按父级分组（//li[1]是每个父的第一个li）
+                    groups = {}
+                    for d in found:
+                        groups.setdefault(id(d.parent), []).append(d)
+                    picked = []
+                    for grp in groups.values():
+                        if pred == "last()":
+                            picked.append(grp[-1])
+                        else:
+                            idx = int(re.search(r"\d+", pred)
+                                      .group()) - 1
+                            if 0 <= idx < len(grp):
+                                picked.append(grp[idx])
+                    found = _doc_order(picked)
+                else:
                     found = [d for d in found
-                             if d.attrs.get(pm.group(1)) == pm.group(2)]
-                elif cm:
-                    found = [d for d in found
-                             if cm.group(2) in d.attrs.get(cm.group(1),
-                                                            "")]
-                elif pred.isdigit():
-                    i = int(pred) - 1
-                    found = found[i:i + 1]
+                             if _xpath_pred_ok(d, pred)]
             nxt.extend(found)
-        cur = nxt
-        if not cur:
+        cur_nodes = _doc_order(nxt)
+        if not cur_nodes:
             break
-    return cur
+    return cur_nodes
+
+
+_ATTR_SEG = re.compile(r"^(text|html|all|textNodes|ownText|href|src|"
+                       r"[\w-]+)$")
+
+
+def _apply_replace(val, pattern, repl):
+    """##正则替换：$1回引用、$$字面$。"""
+    def expand(m):
+        out, i = "", 0
+        while i < len(repl):
+            if repl[i] == "$" and i + 1 < len(repl):
+                nxt = repl[i + 1]
+                if nxt == "$":
+                    out += "$"
+                    i += 2
+                    continue
+                if nxt.isdigit():
+                    j = i + 1
+                    while j < len(repl) and repl[j].isdigit():
+                        j += 1
+                    g = int(repl[i + 1:j])
+                    if g <= (m.lastindex or 0):
+                        out += m.group(g) or ""
+                        i = j
+                        continue
+            out += repl[i]
+            i += 1
+        return out
+    try:
+        return re.sub(pattern, expand, val)
+    except re.error:
+        return val
+
+
+def _node_value(node, attr, base_url=""):
+    if attr == "text":
+        return re.sub(r"\s+", " ", node.text()).strip()
+    if attr == "ownText":
+        return re.sub(r"\s+", " ", _own_text(node)).strip()
+    if attr == "textNodes":
+        return "\n".join(x.strip() for x in node.content
+                         if isinstance(x, str) and x.strip())
+    if attr == "html":
+        return "".join(item if isinstance(item, str)
+                       else _node_html(item)
+                       for item in node.content).strip()
+    if attr == "all":
+        return _node_html(node)
+    val = node.attrs.get(attr, "")
+    if val and attr in ("href", "src"):
+        val = urljoin(base_url, val)
+    if val and attr == "srcset":
+        val = val.split(",")[0].strip().split()[0] \
+            if val.split(",")[0].strip() else ""
+    return val
 
 
 def eval_elements(root, rule):
@@ -658,26 +1095,28 @@ def eval_elements(root, rule):
     rule = rule.split("##")[0]
     for alt in rule.split("||"):
         alt = alt.strip()
+        if not alt:
+            continue
         if alt.startswith(("//", "@XPath", "@xpath")):
+            alt = re.sub(r"/@[\w-]+$|/text\(\)$", "", alt)
             nodes = _xpath_elements(root, alt)
             if nodes:
                 return nodes[::-1] if reverse else nodes
             continue
         if alt.startswith("@css:"):
             alt = alt[5:]
-        # 去掉末尾属性段
+        # 去掉末尾属性段（含 data-original||src 式兜底的残段）
         segs = [s for s in alt.split("@") if s.strip()]
-        if segs and re.match(r"^(text|html|href|src|[\w-]+)$",
-                             segs[-1].strip()) and \
-                not re.match(r"^(class|id|tag|text)\.", segs[-1].strip()):
+        if segs and _ATTR_SEG.match(segs[-1].strip()) and \
+                not re.match(r"^(class|id|tag|text)\.",
+                             segs[-1].strip()):
             segs = segs[:-1]
         nodes = [root]
         for seg in segs:
-            # 段内 && 取并集
             merged = []
             for sub in seg.split("&&"):
                 merged.extend(_select_segment(nodes, sub))
-            nodes = merged
+            nodes = _doc_order(merged)
             if not nodes:
                 break
         if nodes:
@@ -686,120 +1125,324 @@ def eval_elements(root, rule):
 
 
 def eval_string(root, rule, base_url=""):
-    rule = (rule or "").strip()
+    rule = _as_str(rule).strip()
     if not rule or "@js" in rule or "<js>" in rule:
         return ""
-    # ##正则替换
+    # JSON规则（root为dict/list时）
+    if isinstance(root, (dict, list)):
+        items = jsonpath_list(root, rule.split("##")[0])
+        val = "\n".join(str(x) for x in items)
+        if "##" in rule:
+            parts = rule.split("##")
+            if len(parts) >= 2 and parts[1]:
+                val = _apply_replace(
+                    val, parts[1], parts[2] if len(parts) > 2 else "")
+        return val.strip()
+    # ##正则替换（先摘出，&&拼接后再整体替换）
     replace = None
     if "##" in rule:
         parts = rule.split("##")
         rule = parts[0]
         if len(parts) >= 2 and parts[1]:
             replace = (parts[1], parts[2] if len(parts) > 2 else "")
+    # 字段级 && 拼接：a@text&&b@text（段内&&并集在eval_elements处理，
+    # 这里只处理每段都像完整字段规则的情况）
+    if "&&" in rule:
+        parts = [x.strip() for x in rule.split("&&") if x.strip()]
+        if len(parts) > 1 and all(
+                "@" in x or x.startswith(("//", "@css", "text.", "id.",
+                                         "class.", "tag."))
+                for x in parts):
+            vals = [eval_string(root, x, base_url) for x in parts]
+            val = " ".join(v for v in vals if v)
+            if replace and val:
+                val = _apply_replace(val, replace[0], replace[1])
+            return val.strip()
+    # 属性兜底：tag.img@data-original||src（逐元素取第一个非空属性）
+    attr_list = None
+    fm = re.search(r"@([\w-]+(?:\|\|[\w-]+)+)$", rule)
+    if fm and not rule.startswith(("//", "@XPath", "@xpath")):
+        cand = fm.group(1).split("||")
+        # 末段必须是裸属性名（src/text/href等），否则是整规则||备选
+        if cand[-1] in ("src", "href", "text", "html", "all",
+                        "textNodes", "ownText", "title", "alt",
+                        "value", "content") or \
+                cand[-1].startswith("data-"):
+            attr_list = cand
+            rule = rule[:fm.start()] + "@" + cand[0]
     for alt in rule.split("||"):
         alt = alt.strip()
+        if not alt:
+            continue
         if alt.startswith(("//", "@XPath", "@xpath")):
-            # XPath末尾 /@attr 或 /text()
             attr = "text"
-            am = re.search(r"/@([\w-]+)$", alt)
-            if am:
+            am = re.search(r"/?@([\w-]+)$", alt)
+            if am and not alt.endswith("]"):
                 attr, alt = am.group(1), alt[:am.start()]
             elif alt.endswith("/text()"):
                 alt = alt[:-7]
             nodes = _xpath_elements(root, alt)
-            if nodes:
-                node = nodes[0]
-                val = re.sub(r"\s+", " ", node.text()).strip() \
-                    if attr == "text" else node.attrs.get(attr, "")
-                if val and attr in ("href", "src"):
-                    val = urljoin(base_url, val)
-                if val:
-                    if replace:
-                        try:
-                            val = re.sub(replace[0], re.sub(r"\$(\d+)", r"\\g<\1>", replace[1]), val)
-                        except re.error:
-                            pass
-                    return val.strip()
+            vals = []
+            for node in nodes:
+                v = _node_value(node, attr, base_url)
+                if v:
+                    vals.append(v)
+                    if attr not in ("html", "all", "textNodes"):
+                        break
+            if vals:
+                val = "\n".join(vals)
+                if replace:
+                    val = _apply_replace(val, replace[0], replace[1])
+                return val.strip()
             continue
         if alt.startswith("@css:"):
             alt = alt[5:]
         segs = [s for s in alt.split("@") if s.strip()]
         attr = "text"
-        if segs and re.match(r"^(text|html|href|src|[\w-]+)$",
-                             segs[-1].strip()) and \
-                not re.match(r"^(class|id|tag|text)\.", segs[-1].strip()):
+        attrs = attr_list
+        if segs and _ATTR_SEG.match(segs[-1].strip()) and \
+                not re.match(r"^(class|id|tag|text)\.",
+                             segs[-1].strip()):
             attr = segs[-1].strip()
             segs = segs[:-1]
+            if not attrs:
+                attrs = [attr]
+        elif not attrs:
+            attrs = [attr]
         nodes = [root]
         for seg in segs:
             merged = []
             for sub in seg.split("&&"):
                 merged.extend(_select_segment(nodes, sub))
-            nodes = merged
+            nodes = _doc_order(merged)
             if not nodes:
                 break
         if not nodes:
             continue
-        node = nodes[0]
-        if attr == "text":
-            val = re.sub(r"\s+", " ", node.text()).strip()
-        elif attr == "html":
-            val = node.text()
-        else:
-            val = node.attrs.get(attr, "")
-            if val and attr in ("href", "src"):
-                val = urljoin(base_url, val)
-        if val:
+        # 多元素：html/all/textNodes/图片地址类逐个拼接，其余取首个非空
+        multi = attrs[0] in ("html", "all", "textNodes") or \
+            any(a in ("src", "href") or a.startswith("data-")
+                for a in attrs) or \
+            bool(re.search(r"\[[\-\d]+,[\-\d,]+\]|"
+                           r"\[[\-\d]*:[\-\d]*\]", alt))
+        vals = []
+        for node in nodes:
+            v = ""
+            for a in attrs:
+                v = _node_value(node, a, base_url)
+                if v:
+                    break
+            if v:
+                vals.append(v)
+                if not multi:
+                    break
+        if vals:
+            val = "\n".join(vals)
             if replace:
-                try:
-                    val = re.sub(replace[0], re.sub(r"\$(\d+)", r"\\g<\1>", replace[1]), val)
-                except re.error:
-                    pass
+                val = _apply_replace(val, replace[0], replace[1])
             return val.strip()
     return ""
 
 
+def _jp_filter_ok(item, expr):
+    """JSONPath filter：@.id>1 / @.name=='x' / @.id / @=='x'。"""
+    expr = expr.strip()
+    m = re.fullmatch(
+        r"@((?:\.[\w-]+|\['[^']+'\]|\[\"[^\"]+\"\])*)"
+        r"\s*(==|!=|>=|<=|>|<|=~)?\s*(.*)", expr)
+    if not m:
+        return False
+    path, op, raw = m.groups()
+    val = item
+    for key in re.findall(r"\.([\w-]+)|\['([^']+)'\]|\[\"([^\"]+)\"\]",
+                          path or ""):
+        k = next(x for x in key if x)
+        if isinstance(val, dict) and k in val:
+            val = val[k]
+        else:
+            return False
+    if not op:
+        return val not in (None, False, "", [])
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        want = raw[1:-1]
+    elif raw in ("true", "false"):
+        want = raw == "true"
+    elif raw == "null":
+        want = None
+    else:
+        try:
+            want = float(raw)
+            want = int(want) if want == int(want) else want
+        except ValueError:
+            want = raw
+    try:
+        if op == "==":
+            return val == want or str(val) == str(want)
+        if op == "!=":
+            return val != want and str(val) != str(want)
+        if op == "=~":
+            return bool(re.search(str(want), str(val)))
+        a, b = float(val), float(want)
+        return {">": a > b, ">=": a >= b, "<": a < b,
+                "<=": a <= b}[op]
+    except (TypeError, ValueError, re.error):
+        return False
+
+
 def jsonpath_list(data, rule):
-    """JSONPath子集：$.a.b[*] / $.a.* / $..key / data.bookList /
-    @JSon:$.data.* / .data[*]"""
+    """JSONPath子集：$.a.b[*] / $.a.* / $..key（文档序）/ 负索引 /
+    切片 [0:2] / 索引表 [0,2] / filter [?(@.id>1)] / 无$前缀。"""
     rule = (rule or "").strip()
     rule = re.sub(r"^@json:", "", rule, flags=re.I)
     if rule.startswith("."):
         rule = "$" + rule
     if not rule.startswith("$"):
-        if re.fullmatch(r"[\w-]+(\.[\w-]+|\[\*\]|\[\d+\])*",
-                        rule):
+        if re.fullmatch(r"[\w-]+(\.[\w-]+|\[[^\]]*\])*", rule):
             rule = "$." + rule
         else:
             return []
+    # 分词
+    tokens, i, rest = [], 1, rule[1:]
+    while i <= len(rest):
+        if rest.startswith("..", i - 1):
+            m = re.match(r"\.\.([\w-]+|\*)", rest[i - 1:])
+            if m:
+                tokens.append(("rec", m.group(1)))
+                i += m.end()
+                continue
+            m = re.match(r"\.\.(\[[^\]]*\])", rest[i - 1:])
+            if m:
+                tokens.append(("recbracket", m.group(1)[1:-1]))
+                i += m.end()
+                continue
+            break
+        if rest.startswith(".", i - 1):
+            m = re.match(r"\.([\w-]+|\*)", rest[i - 1:])
+            if not m:
+                break
+            tokens.append(("key", m.group(1)))
+            i += m.end()
+            continue
+        if rest.startswith("[", i - 1):
+            # 找配对 ]（filter里可能有嵌套括号但无嵌套[]常见）
+            depth, j, quote = 0, i - 1, None
+            while j < len(rest):
+                ch = rest[j]
+                if quote:
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            tokens.append(("bracket", rest[i:j]))
+            i = j + 2
+            continue
+        break
     cur = [data]
-    tokens = re.findall(r"\.\.(\w[\w-]*)|\.([\w-]+)|\.\*"
-                        r"|\[(\*|\d+)\]|\['([^']+)'\]", rule[1:])
-    for rec, key, idx, qkey in tokens:
-        key = key or qkey
+    for kind, tok in tokens:
         nxt = []
         for item in cur:
-            if rec:
+            if kind in ("rec", "recbracket"):
+                # 递归下降，文档序（先序遍历）
                 stack = [item]
+                # 用显式栈模拟先序：子节点逆序入栈
+                order = []
                 while stack:
                     x = stack.pop()
+                    order.append(x)
                     if isinstance(x, dict):
-                        if rec in x:
-                            nxt.append(x[rec])
-                        stack.extend(x.values())
+                        stack.extend(reversed(list(x.values())))
                     elif isinstance(x, list):
-                        stack.extend(x)
-            elif key:
-                if isinstance(item, dict) and key in item:
-                    nxt.append(item[key])
-            elif idx == "*" or (not idx and not key):
-                if isinstance(item, list):
-                    nxt.extend(item)
-                elif isinstance(item, dict):
-                    nxt.extend(item.values())
-            elif idx.isdigit() and isinstance(item, list) and \
-                    int(idx) < len(item):
-                nxt.append(item[int(idx)])
+                        stack.extend(reversed(x))
+                for x in order:
+                    if kind == "rec" and tok != "*":
+                        if isinstance(x, dict) and tok in x:
+                            nxt.append(x[tok])
+                    elif kind == "rec":    # ..*
+                        if isinstance(x, dict):
+                            nxt.extend(x.values())
+                        elif isinstance(x, list):
+                            nxt.extend(x)
+                    else:
+                        nxt.extend(jsonpath_list(x, "$[" + tok + "]")
+                                   if not tok.startswith("?")
+                                   else [y for y in
+                                         (x if isinstance(x, list)
+                                          else [])
+                                         if _jp_filter_ok(
+                                             y, tok[2:-1]
+                                             if tok.startswith("?(")
+                                             else tok[1:])])
+            elif kind == "key":
+                if tok == "*":
+                    if isinstance(item, list):
+                        nxt.extend(item)
+                    elif isinstance(item, dict):
+                        nxt.extend(item.values())
+                elif isinstance(item, dict) and tok in item:
+                    nxt.append(item[tok])
+                elif isinstance(item, list):
+                    # $.list.name 式：对每个元素取键
+                    for x in item:
+                        if isinstance(x, dict) and tok in x:
+                            nxt.append(x[tok])
+            else:    # bracket
+                t = tok.strip()
+                if t == "*":
+                    if isinstance(item, list):
+                        nxt.extend(item)
+                    elif isinstance(item, dict):
+                        nxt.extend(item.values())
+                elif t.startswith("?"):
+                    expr = t[2:-1] if t.startswith("?(") and \
+                        t.endswith(")") else t[1:]
+                    pool = item if isinstance(item, list) else \
+                        list(item.values()) if isinstance(item, dict) \
+                        else []
+                    nxt.extend(x for x in pool
+                               if _jp_filter_ok(x, expr))
+                elif ":" in t and not t.startswith(("'", '"')):
+                    parts = [int(x) if x.strip() not in ("", "-", "+")
+                             else None for x in t.split(":")[:3]]
+                    while len(parts) < 3:
+                        parts.append(None)
+                    if isinstance(item, (list, str)):
+                        nxt.extend(item[parts[0]:parts[1]:parts[2]])
+                elif "," in t:
+                    for part in t.split(","):
+                        part = part.strip()
+                        if len(part) >= 2 and part[0] in "\"'" and \
+                                part[-1] == part[0]:
+                            k = part[1:-1]
+                            if isinstance(item, dict) and k in item:
+                                nxt.append(item[k])
+                        else:
+                            try:
+                                idx = int(part)
+                            except ValueError:
+                                continue
+                            if isinstance(item, list) and \
+                                    -len(item) <= idx < len(item):
+                                nxt.append(item[idx])
+                elif len(t) >= 2 and t[0] in "\"'" and t[-1] == t[0]:
+                    k = t[1:-1]
+                    if isinstance(item, dict) and k in item:
+                        nxt.append(item[k])
+                else:
+                    try:
+                        idx = int(t)
+                    except ValueError:
+                        continue
+                    if isinstance(item, list) and \
+                            -len(item) <= idx < len(item):
+                        nxt.append(item[idx])
         cur = nxt
         if not cur:
             break
@@ -814,7 +1457,7 @@ def _is_json_rule(rule):
     if r.startswith(("class.", "tag.", "id.", "text.", "@css")):
         return False
     return r.startswith(("$", "@JSon", "@json", "@JSON")) or bool(
-        re.fullmatch(r"[\w-]+(\.[\w-]+|\[\*\])+", r))
+        re.fullmatch(r"[\w-]+(\.[\w-]+|\[[^\]]*\])+", r))
 
 
 # ---------------- 有效性检验 ----------------
@@ -852,7 +1495,12 @@ _JS_LIB_LOCK = threading.Lock()
 
 
 def _node_html(node):
-    attrs = "".join(f' {k}="{v}"' for k, v in node.attrs.items())
+    attrs = "".join(
+        ' %s="%s"' % (k, str(v).replace("&", "&amp;")
+                      .replace('"', "&quot;"))
+        for k, v in node.attrs.items())
+    if node.tag in VOID_TAGS:
+        return f"<{node.tag}{attrs}>"
     inner = "".join(item if isinstance(item, str)
                     else _node_html(item) for item in node.content)
     return f"<{node.tag}{attrs}>{inner}</{node.tag}>"
@@ -943,41 +1591,41 @@ var document = { cookie: "", location: { href: "" },
 var location = document.location;
 var localStorage = { getItem: function() { return null; },
   setItem: function() {}, removeItem: function() {} };
+function __mkResp(r) {
+  return { body: function() { return r.body || ""; },
+           headers: function() { return r.headers || {}; },
+           header: function(n) {
+             return (r.headers && r.headers[n]) || ""; },
+           statusCode: function() { return r.status || 0; },
+           url: function() { return r.url || ""; } };
+}
 var java = {
   ajax: function(url, headers) {
     return __py_ajax(String(url),
       headers ? JSON.stringify(headers) : ""); },
   connect: function(url, headers) {
-    var body = java.ajax(url, headers);
-    return { body: function() { return body; },
-             headers: function() { return {}; },
-             header: function() { return ""; },
-             statusCode: function() { return 200; },
-             url: function() { return url; } }; },
+    return __mkResp(JSON.parse(__py_connect(String(url), "GET", "",
+      headers ? JSON.stringify(headers) : ""))); },
   get: function(k, headers) {
     if (typeof k === "string" && /^https?:/.test(k) &&
         headers !== undefined) {
-      var body = java.ajax(k, headers);
-      return { body: function() { return body; },
-               headers: function(n) { return ""; },
-               header: function(n) { return ""; },
-               statusCode: function() { return 200; },
-               url: function() { return k; } };
+      return __mkResp(JSON.parse(__py_connect(k, "GET", "",
+        headers ? JSON.stringify(headers) : "")));
     }
     return __vars[k] || ""; },
   post: function(url, body, headers) {
-    var b = __py_post(String(url), String(body || ""),
-      headers ? JSON.stringify(headers) : "");
-    return { body: function() { return b; },
-             headers: function(n) { return ""; },
-             header: function(n) { return ""; },
-             statusCode: function() { return 200; },
-             url: function() { return url; } }; },
+    return __mkResp(JSON.parse(__py_connect(String(url), "POST",
+      String(body || ""),
+      headers ? JSON.stringify(headers) : ""))); },
   put: function(k, v) { __vars[k] = String(v); return String(v); },
   getString: function(rule, content) {
     return __py_get_string(String(rule),
       content === undefined ? String(result || "") : String(content),
       String(baseUrl || "")); },
+  getStringList: function(rule, content) {
+    return JSON.parse(__py_get_string_list(String(rule),
+      content === undefined ? String(result || "") : String(content),
+      String(baseUrl || ""))); },
   getElements: function(rule, content) {
     var html = content === undefined ? String(result || "")
       : String(content);
@@ -1001,11 +1649,18 @@ var java = {
     return JSON.parse(__py_hexbytes(String(s))); },
   hexEncodeToString: function(s) { return __py_hexe(String(s)); },
   hexDecodeToString: function(s) { return __py_hexd(String(s)); },
-  encodeURI: function(s, enc) { return encodeURIComponent(String(s)); },
+  encodeURI: function(s, enc) {
+    // Legado语义：保留 / ? = & 等保留字符（同JS encodeURI）；
+    // 带charset时按该编码百分号编码，保留字符同样不编码
+    if (enc) return __py_encode_uri(String(s), String(enc));
+    return encodeURI(String(s)); },
+  encodeURIComponent: function(s, enc) {
+    if (enc) return __py_encode_uri(String(s), String(enc));
+    return encodeURIComponent(String(s)); },
   timeFormat: function(t, fmt) {
     return __py_time_format(String(t), String(fmt || "")); },
   timeFormatUTC: function(t, fmt) {
-    return __py_time_format(String(t), String(fmt || "")); },
+    return __py_time_format_utc(String(t), String(fmt || "")); },
   androidId: function() { return "0123456789abcdef"; },
   getWebViewUA: function() { return __ua; },
   createSymmetricCrypto: function(trans, key, iv) {
@@ -1064,13 +1719,18 @@ class JsEngine:
         self.src = src
         self.session = session
         self.timeout = timeout
-        self.base = (src.get("bookSourceUrl") or "").split("#")[0]
+        self.base = _as_str(src.get("bookSourceUrl")).split("#")[0]
         self.headers = parse_headers(src)
         ctx = _quickjs.Context()
         ctx.set_memory_limit(256 * 1024 * 1024)
         self.ctx = ctx
         ctx.add_callable("__py_ajax", self._ajax)
         ctx.add_callable("__py_post", self._post)
+        ctx.add_callable("__py_connect", self._connect)
+        ctx.add_callable("__py_encode_uri", self._encode_uri)
+        ctx.add_callable("__py_time_format_utc",
+                         lambda t, fmt: self._time_format(t, fmt,
+                                                          utc=True))
         ctx.add_callable("__py_b64bytes", lambda s: json.dumps(
             list(_b64.b64decode(s + "=" * (-len(s) % 4)))))
         ctx.add_callable("__py_hexbytes", lambda s: json.dumps(
@@ -1078,6 +1738,8 @@ class JsEngine:
         ctx.add_callable("__py_select", _elements_json)
         ctx.add_callable("__py_elements", self._elements)
         ctx.add_callable("__py_get_string", self._get_string)
+        ctx.add_callable("__py_get_string_list",
+                         self._get_string_list)
         ctx.add_callable("__py_md5",
                          lambda s: _hashlib.md5(
                              s.encode()).hexdigest())
@@ -1107,14 +1769,13 @@ class JsEngine:
             "putLoginHeader: function() {}, "
             "removeLoginHeader: function() {}};"
             % (json.dumps(self.base), json.dumps(self.base),
-               json.dumps(src.get("bookSourceName") or ""),
-               json.dumps(src.get("bookSourceComment") or ""),
+               json.dumps(_as_str(src.get("bookSourceName"))),
+               json.dumps(_as_str(src.get("bookSourceComment"))),
                json.dumps(self.base)))
         self._load_js_lib()
 
     # -- python回调 --
-    def _ajax(self, url, headers_json=""):
-        url = urljoin(self.base, url)
+    def _req_headers(self, headers_json=""):
         hdrs = dict(self.headers)
         if headers_json:
             try:
@@ -1125,8 +1786,14 @@ class JsEngine:
             except Exception:
                 pass
         hdrs.setdefault("Referer", self.base)
+        return hdrs
+
+    def _ajax(self, url, headers_json=""):
+        url = urljoin(self.base, url)
         try:
-            _st, text, _f = fetch(url, headers=hdrs,
+            _st, text, _f = fetch(url,
+                                  headers=self._req_headers(
+                                      headers_json),
                                   timeout=self.timeout,
                                   session=self.session)
         except Exception:
@@ -1135,22 +1802,49 @@ class JsEngine:
 
     def _post(self, url, body, headers_json=""):
         url = urljoin(self.base, url)
-        hdrs = dict(self.headers)
-        if headers_json:
-            try:
-                extra = json.loads(headers_json)
-                if isinstance(extra, dict):
-                    hdrs.update({str(k): str(v)
-                                 for k, v in extra.items()})
-            except Exception:
-                pass
-        hdrs.setdefault("Referer", self.base)
+        hdrs = self._req_headers(headers_json)
         hdrs.setdefault("Content-Type",
                         "application/x-www-form-urlencoded")
-        _st, text, _f = fetch(url, "POST", body, hdrs,
-                              timeout=self.timeout,
-                              session=self.session)
+        try:
+            _st, text, _f = fetch(url, "POST", body, hdrs,
+                                  timeout=self.timeout,
+                                  session=self.session)
+        except Exception:
+            return ""
         return text
+
+    def _connect(self, url, method="GET", body="",
+                 headers_json=""):
+        """java.connect/get/post：返回含真实statusCode的JSON。"""
+        url = urljoin(self.base, url)
+        hdrs = self._req_headers(headers_json)
+        if method == "POST":
+            hdrs.setdefault("Content-Type",
+                            "application/x-www-form-urlencoded")
+        try:
+            status, text, final = fetch(
+                url, method, body if method == "POST" else None,
+                hdrs, timeout=self.timeout, session=self.session)
+        except Exception:
+            return json.dumps({"status": 0, "body": "", "url": url,
+                               "headers": {}})
+        return json.dumps({"status": status, "body": text,
+                           "url": final, "headers": {}},
+                          ensure_ascii=False)
+
+    @staticmethod
+    def _encode_uri(s, enc):
+        # 保留URI保留字符，只编码非ASCII/空格等（charset如gbk）
+        codec = "gb18030" if str(enc).lower().startswith("gb") \
+            else str(enc)
+        try:
+            raw = s.encode(codec)
+        except (LookupError, UnicodeEncodeError):
+            raw = s.encode("utf-8", "replace")
+        safe = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" \
+            b"0123456789-_.!~*'();/?:@&=+$,#[]"
+        return "".join(chr(b) if b in safe else "%%%02X" % b
+                       for b in raw)
 
     def _elements(self, html, rule):
         if rule.strip().startswith("$"):
@@ -1173,15 +1867,52 @@ class JsEngine:
 
     def _get_string(self, rule, content, base_url):
         rule = rule.strip()
-        if rule.startswith("$"):
+        # ##净化对JSON/Default/CSS/XPath规则都生效
+        replace = None
+        base_rule = rule
+        if "##" in rule:
+            parts = rule.split("##")
+            base_rule = parts[0]
+            if len(parts) >= 2 and parts[1]:
+                replace = (parts[1],
+                           parts[2] if len(parts) > 2 else "")
+        if base_rule.startswith(("$", "@JSon", "@json", "@JSON")):
             try:
-                items = jsonpath_list(json.loads(content),
-                                      rule.split("##")[0])
-                return str(items[0]) if items else ""
+                items = jsonpath_list(json.loads(content), base_rule)
+                val = "\n".join(str(x) for x in items)
             except Exception:
                 return ""
+        else:
+            root = parse_dom(content or "")
+            val = eval_string(root, base_rule,
+                              base_url or self.base)
+        if replace and val:
+            val = _apply_replace(val, replace[0], replace[1])
+        return val
+
+    def _get_string_list(self, rule, content, base_url):
+        rule = rule.strip()
+        base_rule = rule.split("##")[0]
+        if base_rule.startswith(("$", "@JSon", "@json", "@JSON")):
+            try:
+                items = jsonpath_list(json.loads(content), base_rule)
+                return json.dumps([str(x) for x in items],
+                                  ensure_ascii=False)
+            except Exception:
+                return "[]"
         root = parse_dom(content or "")
-        return eval_string(root, rule, base_url or self.base)
+        nodes = eval_elements(root, base_rule)
+        # 末尾属性段（或兜底段）逐元素取值
+        tail = base_rule.rsplit("@", 1)[-1].strip() \
+            if "@" in base_rule else "text"
+        if not _ATTR_SEG.match(tail.split("||")[0]):
+            tail = "text"
+        vals = []
+        for n in nodes:
+            v = eval_string(n, tail, base_url or self.base)
+            if v:
+                vals.append(v)
+        return json.dumps(vals, ensure_ascii=False)
 
     @staticmethod
     def _digest(s, algo):
@@ -1200,7 +1931,7 @@ class JsEngine:
             return ""
 
     @staticmethod
-    def _time_format(t, fmt):
+    def _time_format(t, fmt, utc=False):
         try:
             ts = int(float(t))
             if ts > 10 ** 12:
@@ -1209,7 +1940,8 @@ class JsEngine:
                       .replace("dd", "%d").replace("HH", "%H")
                       .replace("mm", "%M").replace("ss", "%S")) \
                 or "%Y-%m-%d %H:%M:%S"
-            return time.strftime(py_fmt, time.localtime(ts))
+            return time.strftime(
+                py_fmt, time.gmtime(ts) if utc else time.localtime(ts))
         except Exception:
             return str(t)
 
@@ -1315,6 +2047,11 @@ class JsEngine:
                 val = self.ctx.eval(wrapped)
             except Exception as e:
                 last_err = e
+                # 只有语法错误（整段未执行、无副作用）才换包裹方式重试；
+                # 运行时抛错说明已执行过，重试会重复副作用（put/请求）
+                if "SyntaxError" not in str(e) and \
+                        "syntax" not in str(e).lower():
+                    break
                 continue
             if val is not None:
                 return self._convert(val)
@@ -1356,11 +2093,11 @@ def _js_code_of(rule):
 
 def build_search_request(src, keyword, surl_override=None):
     """返回 (method,url,body,charset,headers) 或 None（JS源）。"""
-    surl = (surl_override if surl_override is not None
-            else src.get("searchUrl") or "").strip()
+    surl = _as_str(surl_override if surl_override is not None
+                   else src.get("searchUrl")).strip()
     if not surl or "@js" in surl or "<js>" in surl or "webView" in surl:
         return None
-    base = (src.get("bookSourceUrl") or "").split("#")[0]
+    base = _as_str(src.get("bookSourceUrl")).split("#")[0]
     method, body, charset, headers = "GET", None, None, {}
     url_part = surl
     if ",{" in surl:
@@ -1403,15 +2140,15 @@ def build_search_request(src, keyword, surl_override=None):
 
 def _probe_site(src, timeout):
     """JS源无法静态执行规则时，至少探站点是否可达。"""
-    base = (src.get("bookSourceUrl") or "").split("#")[0]
+    base = _as_str(src.get("bookSourceUrl")).split("#")[0]
     if not base.startswith("http"):
         return "unknown", "需JS判定（无站点地址可探）"
     try:
         status, _t, _f = fetch(base, headers=parse_headers(src),
                                timeout=min(timeout, 10))
     except Exception as e:
-        return "fail", f"需JS判定，但站点不可达（{type(e).__name__}），" \
-                       "疑似失效"
+        why, _fatal, _swap = _fetch_error(e)
+        return "fail", f"需JS判定，但站点不可达（{why}），疑似失效"
     if status in (403, 429, 503):
         return "fail", f"站点返回HTTP {status}（反爬）"
     if status >= 400:
@@ -1522,12 +2259,44 @@ def _source_needs_js(src):
     return False
 
 
+def _fetch_error(e):
+    """请求异常分类：返回 (中文说明, 是否致命不再重试, 可否换协议重试)。
+    DNS/SSL/地址无效/重定向循环换关键词/UA都不会好，直接判失效省时间。"""
+    en = type(e).__name__
+    msg = str(e)
+    low = (en + " " + msg).lower()
+    if "TooManyRedirects" in en or "too many redirects" in low:
+        return "重定向过多/循环（站点跳转异常）", True, False
+    if en in ("InvalidURL", "InvalidSchema", "MissingSchema",
+              "URLRequired", "InvalidHeader") or \
+            isinstance(e, ValueError) and "url" in low:
+        return "搜索地址格式无效", True, False
+    if "SSL" in en or "ssl" in low or "certificate" in low:
+        return "SSL证书/协议错误", True, False
+    if any(k in low for k in ("nameresolution", "name resolution",
+                              "failed to resolve", "getaddrinfo",
+                              "nodename nor servname",
+                              "temporary failure in name")) or \
+            msg.strip().lower() == "dns":
+        return "域名解析失败（站点可能已关/域名失效）", True, False
+    if "Timeout" in en or isinstance(e, TimeoutError):
+        return "连接超时（站点无响应）", False, False
+    if "Connection" in en or "connection" in low:
+        return "连接失败（站点可能已关）", False, True
+    if "ChunkedEncoding" in en or "incomplete" in low:
+        return "响应中断（连接被重置）", False, False
+    return f"请求异常（{en}）", False, False
+
+
+_CAPTCHA_MARKS = ("验证码", "人机验证", "captcha", "滑动验证",
+                  "请完成验证", "安全验证")
+
+
 def _test_source_inner(src, timeout=15):
     """真实执行搜索并用规则取数。返回 (status, info, ms)。
-    status: ok有效 / fail失效 / unknown无法判定（反爬、验证码、
-    webView等，不等于失效）。含JS的源用QuickJS执行并模拟
-    Legado java接口（java.ajax/get/put/getString/md5/base64、
-    source/cookie/cache、org.jsoup子集、jsLib）。"""
+    status: ok有效 / fail失效 / unknown无法判定（需登录/webView/JS渲染
+    等，不等于失效；403/429/503/验证码按用户定义算fail）。
+    多次尝试中只要有一次unknown，最终不被后续fail覆盖。"""
     t0 = time.time()
 
     def ms():
@@ -1536,10 +2305,10 @@ def _test_source_inner(src, timeout=15):
     rule = src.get("ruleSearch") or {}
     if not isinstance(rule, dict):
         rule = {}
-    book_list_rule = rule.get("bookList") or ""
+    book_list_rule = _as_str(rule.get("bookList"))
     if not book_list_rule.strip():
         return "unknown", "无搜索列表规则，无法判定", 0
-    surl = src.get("searchUrl") or ""
+    surl = _as_str(src.get("searchUrl"))
     needs_js = _source_needs_js(src)
     engine = None
     session = requests.Session() if HAS_REQUESTS else None
@@ -1551,11 +2320,11 @@ def _test_source_inner(src, timeout=15):
             engine = JsEngine(src, session=session, timeout=timeout)
         except Exception as e:
             return "unknown", f"JS引擎初始化失败: {e}"[:120], ms()
-    kw0 = (rule.get("checkKeyWord") or "").strip()
+    kw0 = _as_str(rule.get("checkKeyWord")).strip()
     if not kw0 or any(c in kw0 for c in "/{}$@"):
         kw0 = "我的"
     keywords = [kw0] if kw0 != "我的" else ["我的", "斗破苍穹"]
-    if src.get("bookSourceType") == 4:
+    if _source_type(src) == 4:
         # 视频源页面大/接口慢：单次尝试、超时封顶8秒
         keywords = keywords[:1]
         timeout = min(timeout, 8)
@@ -1564,7 +2333,17 @@ def _test_source_inner(src, timeout=15):
         # 尝试序列：换关键词 -> 最后桌面UA+先访首页拿cookie再搜
         attempts = [(k, False) for k in keywords] + \
             [(keywords[-1], True)]
-    last = None
+    last_fail = None
+    last_unknown = None
+    swapped_scheme = None    # 换协议成功后后续尝试沿用
+
+    def note(status, info):
+        nonlocal last_fail, last_unknown
+        if status == "unknown":
+            last_unknown = (status, info, ms())
+        else:
+            last_fail = (status, info, ms())
+
     for kw, desktop_retry in attempts:
         # 构建搜索请求（JS searchUrl先执行）
         surl_override = None
@@ -1595,6 +2374,8 @@ def _test_source_inner(src, timeout=15):
             st, info = _probe_site(src, timeout)
             return st, info, ms()
         method, url, body, charset, opt_headers = req
+        if swapped_scheme and "://" in url:
+            url = swapped_scheme + "://" + url.split("://", 1)[1]
         try:
             headers = _js_headers(engine, src, kw) \
                 if engine is not None else parse_headers(src)
@@ -1605,7 +2386,7 @@ def _test_source_inner(src, timeout=15):
             headers["User-Agent"] = DESKTOP_UA
             if engine is not None:
                 engine.headers["User-Agent"] = DESKTOP_UA
-            base = (src.get("bookSourceUrl") or "").split("#")[0]
+            base = _as_str(src.get("bookSourceUrl")).split("#")[0]
             if base.startswith("http"):
                 try:
                     fetch(base, headers=headers,
@@ -1616,41 +2397,44 @@ def _test_source_inner(src, timeout=15):
             headers.setdefault("Content-Type",
                                "application/x-www-form-urlencoded")
         status = text = final = None
-        for _try in range(2):      # 超时/连接失败自动重试一次
+        # 连接失败可换http/https重试一次；超时/SSL/DNS不做无谓重试
+        for _try in range(2):
             try:
                 status, text, final = fetch(
                     url, method, body, headers, charset, timeout,
                     session=session, max_bytes=2 * 1024 * 1024)
                 break
             except Exception as e:
-                en = type(e).__name__
-                why = ("连接超时（站点无响应）" if "Timeout" in en
-                       else "SSL证书/协议错误" if "SSL" in en
-                       else "域名解析/连接失败（站点可能已关）"
-                       if "Connection" in en else en)
-                last = ("fail", f"请求失败：{why}", ms())
-                if _try == 0 and "Connection" in type(e).__name__:
-                    # http/https写反或站点换协议时互换再试
-                    url = ("http://" + url[8:]) if \
+                why, fatal, can_swap = _fetch_error(e)
+                note("fail", f"请求失败：{why}")
+                if fatal:
+                    return last_fail
+                if _try == 0 and can_swap and not swapped_scheme:
+                    swapped = ("http://" + url[8:]) if \
                         url.startswith("https://") else \
                         ("https://" + url[7:]) if \
                         url.startswith("http://") else url
+                    if swapped != url:
+                        url = swapped
+                        swapped_scheme = url.split("://")[0]
+                        continue
+                break
         if status is None:
             continue
+        if status == 401:
+            return "unknown", "HTTP 401（需登录，无法自动判定）", ms()
         if status in (403, 429, 503):
-            last = ("fail", f"HTTP {status}（反爬拦截，搜索不可用）",
-                    ms())
+            note("fail", f"HTTP {status}（反爬拦截，搜索不可用）")
             continue
         if status >= 400:
             return "fail", f"HTTP {status}（搜索地址失效）", ms()
-        if len(text) < 50:
-            last = ("fail", f"响应过短({len(text)}字)", ms())
-            continue
-        if any(m in text for m in ("验证码", "人机验证", "captcha",
-                                   "滑动验证", "请完成验证")):
-            return "fail", "搜索页要求验证码（反爬）", ms()
-        # 列表规则：JS / JSONPath / HTML规则
-        items = None
+        text = text or ""
+        captcha = any(mk in text for mk in _CAPTCHA_MARKS)
+        login_page = "/login" in (final or "") or \
+            any(mk in text for mk in ("请先登录", "请登录后",
+                                      "登录后查看", "登录后搜索"))
+        # 先试列表规则：结果页页脚含“验证码”字样不能误杀能命中的源；
+        # 短JSON也先解析再判过短
         if engine is not None and ("@js:" in book_list_rule
                                    or "<js>" in book_list_rule):
             try:
@@ -1666,34 +2450,53 @@ def _test_source_inner(src, timeout=15):
                                or first.get("bookName") or "")
                 return "ok", f"JS搜索返回{len(items)}条" + \
                     (f"，首条《{name[:20]}》" if name else ""), ms()
-            last = ("fail", "JS搜索无结果", ms())
+            if captcha:
+                return "fail", "搜索页要求验证码（反爬）", ms()
+            elif login_page:
+                return "unknown", "搜索需登录，无法自动判定", ms()
+            elif kw in text:
+                note("unknown", "页面含关键词但JS列表未命中"
+                                "（可能需登录/规则已变）")
+            else:
+                note("fail", "JS搜索无结果")
             continue
         if _is_json_rule(book_list_rule):
             try:
                 data = json.loads(text)
-                items = jsonpath_list(data,
-                                      book_list_rule.split("##")[0])
-                if items:
-                    return "ok", f"搜索返回{len(items)}条", ms()
-                last = ("fail", "JSON搜索无结果", ms())
-                continue
             except Exception:
+                if captcha:
+                    return "fail", "搜索页要求验证码（反爬）", ms()
                 return "unknown", "响应非JSON（可能需登录/JS），" \
                                   "无法判定", ms()
+            items = jsonpath_list(data,
+                                  book_list_rule.split("##")[0])
+            if items:
+                return "ok", f"搜索返回{len(items)}条", ms()
+            note("fail", "JSON搜索无结果")
+            continue
         root = parse_dom(text)
         items = eval_elements(root, book_list_rule)
         if items:
-            name = eval_string(items[0], rule.get("name") or "", final)
+            name = eval_string(items[0], _as_str(rule.get("name")),
+                               final)
             if name:
                 return "ok", f"搜索返回{len(items)}条，首条" \
                              f"《{name[:20]}》（HTTP {status}）", ms()
             return "ok", f"搜索列表{len(items)}条（书名规则未取到）", ms()
-        if kw in text:
-            last = ("unknown", "页面含关键词但列表规则未命中"
-                               "（可能需JS渲染/规则已变）", ms())
+        if captcha:
+            return "fail", "搜索页要求验证码（反爬）", ms()
+        elif login_page:
+            return "unknown", "搜索需登录，无法自动判定", ms()
+        elif len(text) < 50:
+            note("fail", f"响应过短({len(text)}字)")
+        elif kw in text:
+            note("unknown", "页面含关键词但列表规则未命中"
+                            "（可能需JS渲染/规则已变）")
         else:
-            last = ("fail", "搜索无结果（列表规则未命中）", ms())
-    return last
+            note("fail", "搜索无结果（列表规则未命中）")
+    # unknown优先：某次尝试无法判定，不能被后续关键词的fail覆盖
+    return last_unknown or last_fail or \
+        ("unknown", "无法判定", ms())
 
 
 
@@ -1826,8 +2629,15 @@ def category_lexicon():
         from collections import Counter
         cnt = Counter()
         lib = load_json_file(LIB_PATH, {})
-        for src in lib.get("sources", []):
+        if isinstance(lib, list):
+            lib = {"sources": lib}
+        for src in lib.get("sources", []) \
+                if isinstance(lib, dict) else []:
+            if not isinstance(src, dict):
+                continue
             raw = src.get("exploreUrl") or ""
+            if not isinstance(raw, str):
+                raw = json.dumps(raw, ensure_ascii=False)
             titles = []
             try:
                 e = json.loads(raw)
@@ -1852,7 +2662,7 @@ def category_lexicon():
 def debug_source(src, keyword="我的", log=print, timeout=20):
     """本地调试源：搜索→详情→目录→正文 全链路，逐步输出结果。
     规则含JS时用QuickJS引擎执行搜索（同有效性检验）。"""
-    name = src.get("bookSourceName") or ""
+    name = _as_str(src.get("bookSourceName"))
     log(f"=== 调试书源：{name} ===")
     log(f"书源URL：{src.get('bookSourceUrl')}")
     # 1 搜索
@@ -1988,6 +2798,280 @@ def _name_url_rules(first, links):
     return (f"tag.a.{idx}@text" if idx else "tag.a@text",
             f"tag.a.{idx}@href" if idx else "tag.a@href", ml)
 
+
+_LAZY_ATTRS = ("data-original", "data-src", "data-lazy-src",
+               "data-url", "data-echo")
+_PLACEHOLDER = ("loading", "placeholder", "blank", "spacer",
+                "transparent", "1x1", "default.gif", "grey.gif",
+                "gray.gif")
+
+
+def _img_best_attr(img):
+    """一张图真正该取的属性：懒加载属性优先于占位src。"""
+    for a in _LAZY_ATTRS:
+        if img.attrs.get(a):
+            return a
+    src = img.attrs.get("src") or ""
+    if src and not any(k in src.lower() for k in _PLACEHOLDER):
+        return "src"
+    if img.attrs.get("srcset"):
+        return "srcset"
+    return "src" if src else ""
+
+
+def _cover_rule(item):
+    """封面规则：懒加载封面取data-original/data-src而非占位src，
+    整规则||备选（单张封面在app里备选语义正确）。"""
+    img = next((d for d in item.iter_all() if d.tag == "img"), None)
+    if img is None:
+        return ""
+    attr = _img_best_attr(img)
+    if attr in _LAZY_ATTRS:
+        return f"tag.img@{attr}||tag.img@src"
+    return "tag.img@src" if img.attrs.get("src") or attr else ""
+
+
+def _unique_rule(node, root, child_tag=None, want=None):
+    """给容器生成能唯一定位（回放子元素数=want）的规则。
+    裸div/同class多容器时加序号或祖先限定，避免tag.div重复命中。"""
+    def count(rule):
+        nodes = eval_elements(root, rule)
+        if child_tag:
+            return sum(1 for n in nodes
+                       for d in n.iter_all()
+                       if d.tag == child_tag and d is not n)
+        return len(nodes)
+
+    cands = []
+    if node.attrs.get("id"):
+        cands.append(f"id.{node.attrs['id']}")
+    for cls in node.classes():
+        cands.append(f"class.{cls}")
+        same = [d for d in root.iter_all() if cls in d.classes()]
+        if node in same and len(same) > 1:
+            cands.append(f"class.{cls}.{same.index(node)}")
+    # 祖先限定 + 本级tag序号
+    anc = node.parent
+    while anc is not None and anc.tag != "root":
+        if anc.attrs.get("id") or anc.classes():
+            anc_rules = [_rule_for(anc, root)]
+            for cls in anc.classes():
+                same = [d for d in root.iter_all()
+                        if cls in d.classes()]
+                if anc in same and len(same) > 1:
+                    anc_rules.append(
+                        f"class.{cls}.{same.index(anc)}")
+            sibs = [d for d in anc.iter_all()
+                    if d.tag == node.tag and d is not anc]
+            for anc_rule in anc_rules:
+                if node in sibs:
+                    cands.append(f"{anc_rule}@tag.{node.tag}."
+                                 f"{sibs.index(node)}")
+                cands.append(f"{anc_rule}@tag.{node.tag}")
+            break
+        anc = anc.parent
+    cands.append(f"tag.{node.tag}")
+    if want is not None:
+        for rule in cands:
+            if count(rule) == want:
+                return rule
+    return cands[0]
+
+
+# 视频正文JS：优先player_aaaa里的地址（避开页面广告m3u8），
+# 处理 \/ \u0026 &amp; 转义与相对/协议相对路径，?url=代理取内层
+_M3U8_JS = (
+    "<js>var h=String(result).replace(/\\\\\\//g,'/')"
+    ".replace(/\\\\u0026/gi,'&').replace(/\\\\u002f/gi,'/')"
+    ".replace(/&amp;/gi,'&');"
+    "function pick(t){var ms=t.match(/(?:https?:)?\\/\\/[^\\s\\\"'<>\\\\]+"
+    "\\.m3u8[^\\s\\\"'<>\\\\]*/g)||[];var u='';"
+    "for(var i=0;i<ms.length;i++){var mm=ms[i];"
+    "var j=Math.max(mm.lastIndexOf('https://'),"
+    "mm.lastIndexOf('http://'));"
+    "if(j>0)mm=mm.substring(j);"
+    "if(mm.indexOf('?url=')<0){u=mm;break;}u=mm;}"
+    "if(!u){var rm=t.match(/[\\\"'=\\s(]((?:\\/|\\.\\/|\\.\\.\\/)?"
+    "[\\w\\-\\.\\/]+\\.m3u8(?:\\?[^\\s\\\"'<>\\\\]*)?)/);"
+    "if(rm)u=rm[1];}return u;}"
+    "var u='';var pi=h.indexOf('player_aaaa');"
+    "if(pi>=0)u=pick(h.substring(pi,pi+4000));"
+    "if(!u)u=pick(h);"
+    "if(u&&u.indexOf('//')==0){var pr='https:';"
+    "try{if(typeof baseUrl!=='undefined'&&baseUrl)"
+    "pr=String(baseUrl).split(':')[0]+':';}catch(e){}u=pr+u;}"
+    "else if(u&&u.charAt(0)=='/'){try{"
+    "if(typeof baseUrl!=='undefined'&&baseUrl){"
+    "var bm=String(baseUrl).match(/^https?:\\/\\/[^\\/]+/);"
+    "if(bm)u=bm[0]+u;}}catch(e){}}"
+    "else if(u&&!/^https?:/.test(u)){try{"
+    "if(typeof baseUrl!=='undefined'&&baseUrl){"
+    "var bd=String(baseUrl).replace(/[^\\/]*$/,'');u=bd+u;}}"
+    "catch(e){}}u</js>")
+
+
+def _mixed_img_js(marker):
+    """混合懒加载正文JS：逐图取data-original||data-src||src
+    （整规则||备选在app里是整表备选，逐图兜底必须用JS）。
+    marker为容器class/id，JS按标签深度截取容器HTML。"""
+    return (
+        "<js>var h=String(result);var marker=" + repr(marker) + ";"
+        "if(marker){var i=h.indexOf(marker);"
+        "if(i>=0){var st=h.lastIndexOf('<',i);"
+        "var tm=h.substring(st).match(/^<([a-zA-Z]+)/);"
+        "if(tm){var re=new RegExp('<\\\\/?'+tm[1]+'\\\\b[^>]*>','gi');"
+        "re.lastIndex=st;var depth=0,m,end=h.length;"
+        "while((m=re.exec(h))){"
+        "if(m[0].charAt(1)=='/'){depth--;"
+        "if(depth<=0){end=re.lastIndex;break;}}"
+        "else if(!/\\/>$/.test(m[0]))depth++;}"
+        "h=h.substring(st,end);}}}"
+        "var tags=h.match(/<img[^>]*>/gi)||[];var out=[];"
+        "for(var k=0;k<tags.length;k++){var t=tags[k];var u='';"
+        "var attrs=['data-original','data-src','data-lazy-src',"
+        "'src','srcset'];"
+        "for(var a=0;a<attrs.length;a++){"
+        "var mm=t.match(new RegExp(attrs[a]+'\\\\s*=\\\\s*"
+        "[\\\"\\']([^\\\"\\']+)[\\\"\\']'));"
+        "if(mm&&mm[1]){u=mm[1];"
+        "if(attrs[a]=='src'&&/loading|placeholder|blank/.test(u))"
+        "{u='';continue;}"
+        "if(attrs[a]=='srcset')u=u.split(',')[0].trim().split(/\\s+/)[0];"
+        "break;}}"
+        "if(u&&!/logo|recommend/.test(u))"
+        "out.push('<img src=\"'+u+'\">');}"
+        "out.join('\\n')</js>")
+
+
+def _hay_tokens(node):
+    hay = (" ".join(node.classes()) + " " +
+           (node.attrs.get("id") or "")).lower()
+    return [t for t in re.split(r"[^a-z0-9]+", hay) if t]
+
+
+def _img_is_decor(img):
+    """头像/logo/图标等装饰图不算正文图（评论区头像墙防误判）。"""
+    src = ""
+    for a in _LAZY_ATTRS + ("src",):
+        if img.attrs.get(a):
+            src = img.attrs[a].lower()
+            break
+    toks = _hay_tokens(img)
+    parent = img.parent
+    if parent is not None:
+        toks += _hay_tokens(parent)
+    if any(t in ("avatar", "logo", "icon", "emoji", "face",
+                 "qrcode", "banner") or t.startswith("avatar")
+           for t in toks):
+        return True
+    if any(k in src for k in ("avatar", "/logo", "logo.", "emoji",
+                              "qrcode", "/icon")):
+        return True
+    try:
+        w = int(re.sub(r"\D", "", img.attrs.get("width") or ""))
+        h = int(re.sub(r"\D", "", img.attrs.get("height") or ""))
+        if 0 < w <= 80 and 0 < h <= 80:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _comic_detect(c_root, comic_hint, force_type, toc_texts=()):
+    """漫画站识别。返回 (是否漫画, 容器节点, 容器内正文图列表)。
+
+    信号组合（单靠整页文字量会被长评论区冲掉）：
+    - 密集图片容器：图>=4、容器文字/图<=80、图大多不被链接包裹
+      （封面墙/缩略图墙的图几乎全在<a>里）、容器不是评论/推荐/
+      导航等区块；
+    - 强正文保护：有 content/chapter 类长文本容器（>=800字）且
+      不在图片容器内时，密集容器单独不判漫画（小说+插图盒），
+      除非目录多为第X话；
+    - 旧规则保留：整页文字 < 图数*120（装饰图已排除）。
+    """
+    if force_type in (0, 4):
+        return False, None, []   # 用户强制文本/视频，不套漫画规则
+    imgs = [d for d in c_root.iter_all() if d.tag == "img"
+            and _img_best_attr(d) and not _img_is_decor(d)]
+    if not imgs:
+        return False, None, []
+    img_ids = {id(x) for x in imgs}
+    # 选最小的足够密集容器：图多、非图后代少、文本少；
+    # 评论/推荐/导航等容器硬排除（长评论区不再冒充正文容器）
+    exclude = ("comment", "recommend", "related", "sidebar",
+               "header", "footer", "nav", "navbar", "navigation",
+               "menu", "rank", "avatar", "emoji", "hotlist")
+    best, best_score, best_imgs = None, None, []
+    for d in c_root.iter_all():
+        if d.tag not in ("div", "section", "article", "main", "ul"):
+            continue
+        toks = _hay_tokens(d)
+        if any(t in exclude or t.startswith(("comment",
+                                             "recommend"))
+               for t in toks):
+            continue
+        d_imgs = [x for x in d.iter_all()
+                  if x.tag == "img" and id(x) in img_ids]
+        if len(d_imgs) < min(3, len(imgs)):
+            continue
+        desc = sum(1 for _ in d.iter_all()) - 1
+        bonus = 3 if any(k in toks for k in
+                         ("content", "chapter", "comic", "pic",
+                          "img", "reader", "photo", "page")) else 0
+        score = (len(d_imgs) * 2 - (desc - len(d_imgs)) * 1.0
+                 - len(d.text()) / 200 + bonus)
+        if best_score is None or score > best_score or \
+                (score == best_score and
+                 len(d_imgs) < len(best_imgs)):
+            best, best_score, best_imgs = d, score, d_imgs
+    if best is None:
+        best, best_imgs = c_root, imgs
+    n = len(best_imgs)
+    text_per = len(best.text()) / n if n else 999
+    linked = 0
+    for im in best_imgs:
+        p = im.parent
+        while p is not None and p is not best:
+            if p.tag == "a" and p.attrs.get("href"):
+                linked += 1
+                break
+            p = p.parent
+    linked_ratio = linked / n if n else 1
+    srcs = [im.attrs.get(_img_best_attr(im)) or ""
+            for im in best_imgs]
+    distinct = len(set(srcs)) / n if n else 0
+    # 目录多为第X话是漫画强信号（小说多为第X章）
+    hua = sum(1 for t in toc_texts
+              if re.search(r"第.{1,8}话", t))
+    hua_ratio = hua / len(toc_texts) if toc_texts else 0
+    hua_strong = len(toc_texts) >= 5 and hua_ratio >= 0.6
+    # 强正文容器（小说正文）：长文本且不在图片容器内
+    strong_text = False
+    for d in c_root.iter_all():
+        if d.tag not in ("div", "article", "section"):
+            continue
+        toks = _hay_tokens(d)
+        if any(k in toks for k in ("content", "chapter", "text",
+                                   "article")) \
+                and len(d.text()) >= 800 \
+                and d is not best and best not in d.iter_all():
+            strong_text = True
+            break
+    dense = (n >= 4 and text_per <= 80 and linked_ratio <= 0.34
+             and distinct >= 0.8)
+    dense_hua = (hua_strong and n >= 3 and text_per <= 80
+                 and distinct >= 0.8)
+    is_comic = bool(
+        (len(imgs) >= 4 and (comic_hint or force_type == 2
+                             or len(c_root.text()) < len(imgs) * 120)
+         or (len(imgs) >= 3 and comic_hint)
+         or (force_type == 2 and len(imgs) >= 2))
+        or ((dense or dense_hua)
+            and (not strong_text or hua_strong
+                 or comic_hint or force_type == 2)))
+    return is_comic, best, best_imgs
+
+
 def generate_source(site_url, keyword="我的", log=lambda s: None,
                     timeout=20, force_type=None):
     """自动分析网站生成书源。返回 (source_dict, report_lines)。"""
@@ -1995,7 +3079,8 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     if not re.match(r"https?://", site_url):
         site_url = "https://" + site_url
     log(f"抓取首页 {site_url}")
-    status, html, final = fetch(site_url, timeout=timeout)
+    _home = fetch(site_url, timeout=timeout)
+    status, html, final = _home
     if status >= 400:
         raise RuntimeError(f"首页 HTTP {status}")
     root = parse_dom(html)
@@ -2009,8 +3094,11 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         site_name = urlparse(final).netloc
     base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
     log(f"站名：{site_name}")
-    charset = "gbk" if re.search(r"charset\s*=\s*[\"']?gb",
-                                 html[:65536], re.I) else None
+    # charset来源：HTTP头(fetch探测)或meta，任一声明gb*即按GBK处理
+    _detected = getattr(_home, "charset", None) or ""
+    charset = "gbk" if _detected.lower().startswith("gb") or \
+        re.search(r"charset\s*=\s*[\"']?gb", html[:65536], re.I) \
+        else None
     form = _find_search_form(root, final)
     if not form:
         raise RuntimeError("首页未找到搜索表单（可能是JS渲染或无搜索功能）")
@@ -2023,7 +3111,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     param_enc = "gb18030" if charset else "utf-8"
     if method == "POST":
         body_tpl = urlencode({**hidden, key_name: "{{key}}"},
-                             safe="{}")
+                             safe="{}", encoding=param_enc)
         opt = {"method": "POST", "body": body_tpl}
         if charset:
             opt["charset"] = charset
@@ -2093,10 +3181,12 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         return kw_hit * 100 + min(len(items), 30) + min(avg_len, 200) / 10
     cands.sort(key=cand_score, reverse=True)
     container, item_tag, item_cls, items = cands[0]
+    cont_rule = _unique_rule(container, s_root, child_tag=item_tag,
+                             want=len(items))
     if item_cls:
-        book_list = f"{_rule_for(container, s_root)}@class.{item_cls}"
+        book_list = f"{cont_rule}@class.{item_cls}"
     else:
-        book_list = f"{_rule_for(container, s_root)}@tag.{item_tag}"
+        book_list = f"{cont_rule}@tag.{item_tag}"
     first = items[0]
     # 书名/链接：item内文本最长的链接
     links = [d for d in first.iter_all()
@@ -2110,8 +3200,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         "intro": _item_field_rule(first, ("intro", "desc", "summary")),
         "kind": _item_field_rule(first, ("kind", "category", "type")),
         "lastChapter": _item_field_rule(first, ("last", "new", "update")),
-        "coverUrl": "tag.img@src" if any(d.tag == "img"
-                                         for d in first.iter_all()) else "",
+        "coverUrl": _cover_rule(first),
         "bookUrl": url_rule, "wordCount": "", "checkKeyWord": keyword,
     }
     # 自验证搜索
@@ -2152,7 +3241,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
             break
     chapter_links = [d for d in d_root.iter_all()
                      if d.tag == "a" and re.search(
-                         r"第.{1,8}[章节回卷话]", d.text())]
+                         r"第.{1,8}[章节回卷话集]", d.text())]
     if toc_url and len(chapter_links) < 10:
         info_rules["tocUrl"] = toc_rule
         log(f"目录页分离：{toc_url}")
@@ -2167,7 +3256,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
     chapter_list, chapter_name, chapter_url = "", "tag.a@text", "tag.a@href"
     best_toc = None
     for node, tag, cls, lst in toc_cands:
-        hits = sum(1 for x in lst if re.search(r"第.{1,8}[章节回卷话]",
+        hits = sum(1 for x in lst if re.search(r"第.{1,8}[章节回卷话集]",
                                                x.text()))
         if hits >= 5 and (best_toc is None or hits > best_toc[0]):
             best_toc = (hits, node, tag, cls, lst)
@@ -2182,18 +3271,19 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                           None)
                 hrefs.append(a_.attrs["href"] if a_ else "")
             view_n = sum(1 for h in hrefs if re.search(
-                r"/(view|read|chapter)/|read-|chapter", h))
+                r"/(view|read|chapter|play)/|read-|chapter|/play[-_]",
+                h))
             if view_n >= 3 and len(set(hrefs)) == len(hrefs):
                 best_toc = (view_n, node, tag, cls, lst)
     first_chapter_url = ""
     if best_toc:
         hits, node, tag, cls, lst = best_toc
-        chapter_list = f"{_rule_for(node, t_root)}@" + \
+        chapter_list = f"{_unique_rule(node, t_root, child_tag=tag, want=len(lst))}@" + \
             (f"class.{cls}" if cls else f"tag.{tag}")
         for x in lst:
             a = next((d for d in x.iter_all()
                       if d.tag == "a" and d.attrs.get("href")), None)
-            if a and re.search(r"第.{1,8}[章节回卷话]", a.text()):
+            if a and re.search(r"第.{1,8}[章节回卷话集]", a.text()):
                 first_chapter_url = urljoin(t_final, a.attrs["href"])
                 break
         if not first_chapter_url and lst:
@@ -2219,7 +3309,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         # 空条目过滤：混入无章节名的li时用:has收窄
         v_all = eval_elements(t_root, chapter_list)
         empty_n = sum(1 for x in v_all if not re.search(
-            r"第.{1,8}[章节回卷话]", x.text()))
+            r"第.{1,8}[章节回卷话集]", x.text()))
         if empty_n:
             cont = _rule_for(node, t_root)
             cont_cls = cont.split("class.")[-1] if "class." in cont \
@@ -2228,7 +3318,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                 # 章节链接共同特征（如 read-）收窄，排除空条目
                 hrefs = []
                 for x in lst:
-                    if re.search(r"第.{1,8}[章节回卷话]", x.text()):
+                    if re.search(r"第.{1,8}[章节回卷话集]", x.text()):
                         a_ = next((d for d in x.iter_all()
                                    if d.tag == "a" and
                                    d.attrs.get("href")), None)
@@ -2270,7 +3360,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
         nums = []
         for x in lst:
             m = re.search(r"第([0-9零一二三四五六七八九十百千]+)"
-                          r"[章节回卷话]", x.text())
+                          r"[章节回卷话集]", x.text())
             if m:
                 nums.append(cn_num(m.group(1)))
         if len(nums) >= 2 and nums[0] > nums[-1]:
@@ -2305,67 +3395,96 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                     best_node, best_len = d, score
         if best_node is not None:
             content_rules["content"] = \
-                f"{_rule_for(best_node, c_root)}@text"
+                f"{_unique_rule(best_node, c_root, want=1)}@text"
             v_text = eval_string(c_root, content_rules["content"],
                                  c_final)
             report.append(f"正文验证：取到{len(v_text)}字")
             log(report[-1])
-        for d in c_root.iter_all():
-            if d.tag == "a" and "下一章" in d.text():
-                content_rules["nextContentUrl"] = "text.下一章@href"
+        for want in ("下一页", "下一话", "下一章", "下一节"):
+            hit = next((d for d in c_root.iter_all()
+                        if d.tag == "a" and want in d.text()), None)
+            if hit is not None:
+                content_rules["nextContentUrl"] = \
+                    f"text.{want}@href"
                 break
-    # 漫画站识别：章节页图片多、正文文字少，或站名/网址含漫画
+    # 漫画站识别：密集图片容器/站名含漫画/强制图片，详见
+    # _comic_detect（长评论区不再冲掉整页文字量信号）
     source_type = 0
     if c_root is not None:
-        imgs = [d for d in c_root.iter_all() if d.tag == "img" and
-                (d.attrs.get("src") or d.attrs.get("data-src") or
-                 d.attrs.get("data-original"))]
         comic_hint = any(k in (site_name + site_url).lower()
                          for k in ("漫画", "manhua", "comic"))
-        if len(imgs) >= 4 and (comic_hint or
-                               len(c_root.text()) < len(imgs) * 120):
+        toc_texts = [x.text() for x in lst] if best_toc else []
+        is_comic, best, best_imgs = _comic_detect(
+            c_root, comic_hint, force_type, toc_texts)
+        if is_comic:
             source_type = 2
-            # 懒加载图 src 常是占位图，优先 data-original/data-src
-            attr = "src"
-            for cand in ("data-original", "data-src", "data-lazy-src"):
-                if sum(1 for d in imgs if d.attrs.get(cand)) >= \
-                        len(imgs) * 0.5:
-                    attr = cand
-                    break
-            # 找图片最集中的容器
-            best, best_n = None, 0
-            for d in c_root.iter_all():
-                n = sum(1 for x in d.iter_all() if x.tag == "img")
-                if n > best_n and d.tag in ("div", "section",
-                                            "article"):
-                    best, best_n = d, n
+            cont_rule = _unique_rule(best, c_root, child_tag="img",
+                                     want=len(best_imgs)) \
+                if best is not c_root else ""
+            attrs_used = [_img_best_attr(x) for x in best_imgs]
+            uniq_attrs = sorted(set(attrs_used))
+            if len(uniq_attrs) == 1 and uniq_attrs[0] != "srcset":
+                attr = uniq_attrs[0]
+                content = (f"{cont_rule}@tag.img@{attr}"
+                           if cont_rule else f"tag.img@{attr}")
+                # 自验证回放张数
+                v_n = len(eval_elements(c_root, content))
+                report.append(
+                    f"识别为漫画站，章节页{len(best_imgs)}张图，"
+                    f"正文规则取图片@{attr}，回放{v_n}张")
+            else:
+                # 混合懒加载/srcset：逐图兜底JS
+                marker = best.attrs.get("id") or \
+                    (best.classes()[0] if best.classes() else "")
+                content = _mixed_img_js(marker)
+                report.append(
+                    f"识别为漫画站，章节页{len(best_imgs)}张图，"
+                    f"混合懒加载属性{uniq_attrs}，正文用逐图兜底JS")
             content_rules = {
-                "content": (f"{_rule_for(best, c_root)}@tag.img@{attr}"
-                            if best is not None
-                            else f"tag.img@{attr}"),
+                "content": content,
                 "nextContentUrl": content_rules.get(
                     "nextContentUrl", ""),
                 "replaceRegex": ""}
-            report.append(f"识别为漫画站，章节页{len(imgs)}张图，"
-                          f"正文规则取图片@{attr}")
             log(report[-1])
-    # 视频站识别：详情页含m3u8/播放链接/player_aaaa
-    if source_type == 0 and (".m3u8" in d_html or
+    # 视频站识别：详情页含m3u8/player_aaaa，或集数链接+/play/
+    # （非MacCMS），或用户强制视频类型
+    ep_links = [d for d in d_root.iter_all()
+                if d.tag == "a" and d.attrs.get("href") and
+                re.search(r"第.{1,8}集", d.text())]
+    play_ep_links = [d for d in ep_links
+                     if "/play/" in d.attrs["href"] or
+                     "/vod/play/" in d.attrs["href"]]
+    if source_type == 0 and force_type in (None, 4) and \
+            (force_type == 4 or ".m3u8" in d_html or
                              "/vod/play/" in d_html or
-                             "player_aaaa" in d_html):
+                             "player_aaaa" in d_html or
+                             len(play_ep_links) >= 3):
         source_type = 4
-        play_links = [d for d in d_root.iter_all()
-                      if d.tag == "a" and d.attrs.get("href") and
-                      ("/vod/play/" in d.attrs["href"] or
-                       "播放" in d.text())]
-        if play_links:
-            chapter_list = '@css:a[href*="/vod/play/"]' if any(
-                "/vod/play/" in d.attrs["href"]
-                for d in play_links) else "text.播放"
-            chapter_name, chapter_url = "text", "href"
-        content_rules = {
-            "content": "<js>var h=String(result).replace(/\\\\\\//g,'/');var ms=h.match(/https?:\\/\\/[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*/g)||[];var u='';for(var i=0;i<ms.length;i++){var m=ms[i];var j=m.lastIndexOf('https://');if(j>0)m=m.substring(j);if(m.indexOf('?url=')<0){u=m;break;}u=m;}u</js>",
-            "nextContentUrl": "", "replaceRegex": ""}
+        # 目录：已有目录规则能取到>=3条集数就保留（不被立即播放污染），
+        # 否则按集数链接的href特征生成
+        toc_ok = False
+        if chapter_list:
+            try:
+                toc_items = eval_elements(t_root, chapter_list)
+                toc_ok = sum(1 for x in toc_items
+                             if re.search(r"第.{1,8}[集章节话]",
+                                          x.text())) >= 3
+            except Exception:
+                toc_ok = False
+        if not toc_ok:
+            pool = play_ep_links or ep_links or \
+                [d for d in d_root.iter_all()
+                 if d.tag == "a" and d.attrs.get("href") and
+                 ("/vod/play/" in d.attrs["href"] or
+                  "/play/" in d.attrs["href"])]
+            if pool:
+                pat = "/vod/play/" if any(
+                    "/vod/play/" in d.attrs["href"] for d in pool) \
+                    else "/play/"
+                chapter_list = f'@css:a[href*="{pat}"]'
+                chapter_name, chapter_url = "text", "href"
+        content_rules = {"content": _M3U8_JS, "nextContentUrl": "",
+                         "replaceRegex": ""}
         m = re.search(r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*",
                       d_html)
         report.append("识别为视频站，类型设为视频；"
@@ -2416,7 +3535,8 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                 if href.rstrip("/") == final.rstrip("/"):
                     continue
                 if re.search(r"/(view|read|detail|book-\d|list/\d+"
-                             r"\.html)", href):
+                             r"\.html|book/\d|novel/[^/]+$|"
+                             r"vod/detail)", href):
                     continue  # 详情/正文链接不是分类
                 score = 0
                 if any(k in href.lower() for k in href_words):
@@ -2507,7 +3627,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                 node, tag, cls, items = picked
                 entries.append({"title": title, "url": href})
                 if not explore_rules.get("bookList"):
-                    bl = f"{_rule_for(node, e_root)}@" + \
+                    bl = f"{_unique_rule(node, e_root, child_tag=tag, want=len(items))}@" + \
                         (f"class.{cls}" if cls else f"tag.{tag}")
                     first = items[0]
                     links = [a for a in first.iter_all()
@@ -2523,9 +3643,7 @@ def generate_source(site_url, keyword="我的", log=lambda s: None,
                             first, ("kind", "category", "type")),
                         "lastChapter": _item_field_rule(
                             first, ("last", "new", "update")),
-                        "coverUrl": "tag.img@src" if any(
-                            x.tag == "img" for x in first.iter_all())
-                        else "",
+                        "coverUrl": _cover_rule(first),
                         "bookUrl": ur, "wordCount": ""}
                     v = eval_elements(e_root, bl)
                     report.append(
@@ -3732,6 +4850,9 @@ class SourcePanel(tk.Frame):
     def is_dup(self, idx):
         if idx in self.app.dups_of(self.kind):
             return True
+        return self.is_lib_dup(idx)
+
+    def is_lib_dup(self, idx):
         return self.kind == "imp" and idx in self.app.lib_dups
 
     def status_of(self, idx):
@@ -3783,8 +4904,7 @@ class SourcePanel(tk.Frame):
                     continue
             elif self.stat_filter and \
                     self.stat_filter.startswith("type"):
-                if (s.get("bookSourceType") or 0) != \
-                        int(self.stat_filter[4:]):
+                if _source_type(s) != int(self.stat_filter[4:]):
                     continue
             elif self.stat_filter == "libdup":
                 if not self.is_lib_dup(i):
@@ -3811,8 +4931,7 @@ class SourcePanel(tk.Frame):
                     "search": "是" if flag_on(
                         s, "enabledSearch") else "否",
                     "dup": "是" if self.is_dup(i) else "否",
-                    "type": TYPE_TEXT.get(
-                        s.get("bookSourceType", 0), "?"),
+                    "type": TYPE_TEXT.get(_source_type(s), "?"),
                     "group": None,
                     "status": STATUS_TEXT.get(
                         self.status_of(i), "未测试"),
@@ -3832,10 +4951,10 @@ class SourcePanel(tk.Frame):
             st = self.app.status_of_src(s)
             self.tree.insert("", "end", iid=str(i), text="",
                              values=(
-                                 s.get("bookSourceName") or "",
-                                 s.get("bookSourceGroup") or "未分组",
-                                 TYPE_TEXT.get(
-                                     s.get("bookSourceType", 0), "?"),
+                                 _as_str(s.get("bookSourceName")),
+                                 _as_str(s.get("bookSourceGroup"))
+                                 or "未分组",
+                                 TYPE_TEXT.get(_source_type(s), "?"),
                                  "是" if flag_on(s, "enabled") else "否",
                                  "是" if flag_on(s, "enabledExplore")
                                  else "否",
@@ -3844,7 +4963,7 @@ class SourcePanel(tk.Frame):
                                  "是" if self.is_dup(i) else "否",
                                  STATUS_TEXT.get(self.status_of(i), ""),
                                  st.get("ms", ""), st.get("info", ""),
-                                 s.get("bookSourceUrl") or ""),
+                                 _as_str(s.get("bookSourceUrl"))),
                              tags=(self.status_of(i),))
         self.app.update_stats()
 
@@ -3964,11 +5083,15 @@ class SourcePanel(tk.Frame):
                    2: "图片源", 4: "视频源"}
         for i in self.visible:
             src = self.sources[i]
-            special = "特殊" in (src.get("bookSourceGroup") or "")
-            base = base_of.get(src.get("bookSourceType", 0), "小说源")
+            special = "特殊" in _as_str(src.get("bookSourceGroup"))
+            base = base_of.get(_source_type(src), "小说源")
             src["bookSourceGroup"] = base + \
                 (",🔞特殊源" if special else "")
         order = ["小说源", "图片源", "视频源", "🔞特殊源"]
+        if len(self.visible) < len(self.sources):
+            # 只规范当前列表时不重置全部分组顺序，缺的规范组补到后面
+            cur = list(self.group_order)
+            order = cur + [g for g in order if g not in cur]
         if self.kind == "lib":
             self.app.lib_group_order = order
         else:
@@ -3977,18 +5100,25 @@ class SourcePanel(tk.Frame):
             f"当前列表 {len(self.visible)} 个书源分组已规范")
 
     def normalize_names(self):
+        migrated = False
         for i in self.visible:
             src = self.sources[i]
-            special = "特殊" in (src.get("bookSourceGroup") or "")
+            special = "特殊" in _as_str(src.get("bookSourceGroup"))
             name = re.sub(
                 r"[\U0001F000-\U0001FAFF☀-➿⬀-⯿️\s]+", "",
-                src.get("bookSourceName") or "")
+                _as_str(src.get("bookSourceName")))
             old_key = src_key(src)
             src["bookSourceName"] = ("🔞" + name) if special else name
             new_key = src_key(src)
             if old_key != new_key and old_key in self.app.status:
                 self.app.status[new_key] = \
                     self.app.status.pop(old_key)
+                migrated = True
+        if migrated:
+            try:
+                save_json_file(STATUS_PATH, self.app.status)
+            except Exception:
+                pass
         self.after_change(
             f"当前列表 {len(self.visible)} 个书源名称已规范")
 
@@ -4002,13 +5132,22 @@ class SourcePanel(tk.Frame):
             if not any(g in ("小说源", "图片源", "视频源")
                        for g in groups):
                 groups.insert(0, base_of.get(
-                    src.get("bookSourceType", 0), "小说源"))
+                    _source_type(src), "小说源"))
             if "🔞特殊源" not in groups:
                 groups.append("🔞特殊源")
             src["bookSourceGroup"] = ",".join(groups)
-            name = src.get("bookSourceName") or ""
+            name = _as_str(src.get("bookSourceName"))
             if not name.startswith("🔞"):
+                old_key = src_key(src)
                 src["bookSourceName"] = "🔞" + name
+                new_key = src_key(src)
+                if old_key in self.app.status:
+                    self.app.status[new_key] = \
+                        self.app.status.pop(old_key)
+                    try:
+                        save_json_file(STATUS_PATH, self.app.status)
+                    except Exception:
+                        pass
         self.after_change(f"{len(sel)} 个书源已标记为特殊源")
 
     def _move_to_group(self, group):
@@ -4222,11 +5361,12 @@ class SourcePanel(tk.Frame):
         st = self.app.status_of_src(s)
         k = self.sort_key
         if k == "name":
-            return (s.get("bookSourceName") or "").lower()
+            return _as_str(s.get("bookSourceName")).lower()
         if k == "group":
-            return (s.get("bookSourceGroup") or "未分组").lower()
+            return (_as_str(s.get("bookSourceGroup"))
+                    or "未分组").lower()
         if k == "type":
-            return s.get("bookSourceType", 0)
+            return _source_type(s)
         if k in FLAG_FIELDS:
             return flag_on(s, FLAG_FIELDS[k])
         if k == "dup":
@@ -4234,10 +5374,13 @@ class SourcePanel(tk.Frame):
         if k == "status":
             return STATUS_TEXT.get(self.status_of(i), "")
         if k == "resp":
-            return st.get("ms") or 10 ** 9
+            try:
+                return float(st.get("ms"))
+            except (TypeError, ValueError):
+                return 10 ** 9
         if k == "info":
-            return st.get("info", "")
-        return (s.get("bookSourceUrl") or "").lower()
+            return _as_str(st.get("info", ""))
+        return _as_str(s.get("bookSourceUrl")).lower()
 
     def sort_by(self, key):
         if self.sort_key == key:
@@ -4344,10 +5487,20 @@ class SourcePanel(tk.Frame):
         if not path:
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                items = parse_sources_text(f.read())
+            with open(path, "rb") as f:
+                raw = f.read()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("gb18030", "replace")
+            items = parse_sources_text(text)
         except Exception as e:
             messagebox.showerror("导入失败", str(e))
+            return
+        if not items:
+            messagebox.showerror(
+                "导入失败", "未解析到书源（文件不是书源JSON，"
+                "或书源缺少 bookSourceUrl）")
             return
         self.sources.extend(items)
         self.after_change(f"已导入 {len(items)} 个书源"
@@ -4365,6 +5518,9 @@ class SourcePanel(tk.Frame):
         def work():
             try:
                 status, text, _ = fetch(url, timeout=30)
+                if status != 200:
+                    raise RuntimeError(
+                        f"下载失败：HTTP {status}，未导入")
                 items = parse_sources_text(text)
                 self.app.result_q.put(("import", self, items, None))
             except Exception as e:
@@ -4409,9 +5565,11 @@ class SourcePanel(tk.Frame):
 
     def _merge(self, idxs, skip_dup=False):
         lib_by_url = {norm_url(s.get("bookSourceUrl")): i
-                      for i, s in enumerate(self.app.lib_sources)}
+                      for i, s in enumerate(self.app.lib_sources)
+                      if norm_url(s.get("bookSourceUrl"))}
         dup_sel = [i for i in idxs
                    if norm_url(self.sources[i].get("bookSourceUrl"))
+                   and norm_url(self.sources[i].get("bookSourceUrl"))
                    in lib_by_url]
         overwrite = False
         if dup_sel and not skip_dup:
@@ -4427,14 +5585,15 @@ class SourcePanel(tk.Frame):
         for i in idxs:
             s = copy.deepcopy(self.sources[i])
             k = norm_url(s.get("bookSourceUrl"))
-            if k in lib_by_url:
+            if k and k in lib_by_url:
                 if overwrite:
                     self.app.lib_sources[lib_by_url[k]] = s
                     updated += 1
                 else:
                     skipped += 1
             else:
-                lib_by_url[k] = len(self.app.lib_sources)
+                if k:
+                    lib_by_url[k] = len(self.app.lib_sources)
                 self.app.lib_sources.append(s)
                 added += 1
         self.app.save_library()
@@ -4648,8 +5807,16 @@ class App:
         lib = load_json_file(LIB_PATH, {})
         if isinstance(lib, list):
             lib = {"sources": lib, "group_order": []}
-        self.lib_sources = lib.get("sources", [])
-        self.lib_group_order = lib.get("group_order", [])
+        if not isinstance(lib, dict):
+            lib = {}
+        raw_sources = lib.get("sources", [])
+        self.lib_sources = [s for s in raw_sources
+                            if isinstance(s, dict)] \
+            if isinstance(raw_sources, list) else []
+        raw_order = lib.get("group_order", [])
+        self.lib_group_order = [g for g in raw_order
+                                if isinstance(g, str)] \
+            if isinstance(raw_order, list) else []
         self.imp_sources = []
         self.imp_group_order = []
         self.status = load_json_file(STATUS_PATH, {})
@@ -4920,14 +6087,21 @@ class App:
 
     def status_of_src(self, src):
         st = self.status.get(src_key(src))
-        if st is not None:
+        if isinstance(st, dict):
             return st
+        if st is not None:
+            return {}   # status.json被改成非对象形状时不崩
         # 旧版本改名后key对不上：按URL回退匹配并迁移
-        prefix = norm_url(src.get("bookSourceUrl")) + "|"
-        cands = [k for k in self.status if k.startswith(prefix)]
+        # （含旧版norm不保留#标记的key）
+        url_norm = norm_url(src.get("bookSourceUrl"))
+        prefixes = {url_norm + "|",
+                    url_norm.split("#")[0] + "|"}
+        cands = [k for k in self.status
+                 if any(k.startswith(px) for px in prefixes)]
         if len(cands) == 1:
             self.status[src_key(src)] = self.status.pop(cands[0])
-            return self.status[src_key(src)]
+            st = self.status[src_key(src)]
+            return st if isinstance(st, dict) else {}
         return {}
 
     def update_stats(self):
@@ -4956,12 +6130,12 @@ class App:
                 counts[st] += 1
             if panel.is_dup(i):
                 counts["dup"] += 1
-                if panel.kind == "imp":
-                    counts["libdup"] += 1
+            if panel.is_lib_dup(i):
+                counts["libdup"] += 1
             for key, field in FLAG_FIELDS.items():
                 if flag_on(panel.sources[i], field):
                     counts[key] += 1
-            t = panel.sources[i].get("bookSourceType") or 0
+            t = _source_type(panel.sources[i])
             if f"type{t}" in counts:
                 counts[f"type{t}"] += 1
         for key, card in self.stat_cards.items():
@@ -4993,9 +6167,11 @@ class App:
         self._dups_cache = {"lib": dup_map(self.lib_sources),
                             "imp": dup_map(self.imp_sources)}
         lib_urls = {norm_url(s.get("bookSourceUrl"))
-                    for s in self.lib_sources}
+                    for s in self.lib_sources} - {""}
         self.lib_dups = {i for i, s in enumerate(self.imp_sources)
-                         if norm_url(s.get("bookSourceUrl")) in lib_urls}
+                         if norm_url(s.get("bookSourceUrl"))
+                         and norm_url(s.get("bookSourceUrl"))
+                         in lib_urls}
 
     def dups_of(self, kind):
         return self._dups_cache.get(kind, {})
@@ -5044,6 +6220,11 @@ class App:
         for i in idxs:
             self.status[src_key(panel.sources[i])] = \
                 {"status": "testing", "info": "", "ms": ""}
+        # 主线程先快照：工作线程不再读panel.sources，
+        # 检验中删/排列表不会让线程下标越界卡死
+        snapshot = [(i, src_key(panel.sources[i]),
+                     copy.deepcopy(panel.sources[i]))
+                    for i in idxs]
         panel.refresh()
         workers = min(32, max(1, self.workers_var.get()))
         timeout = max(3, self.timeout_var.get())
@@ -5054,7 +6235,7 @@ class App:
 
             def run_one(src):
                 host = urlparse(
-                    (src.get("bookSourceUrl") or "")
+                    _as_str(src.get("bookSourceUrl"))
                     .split("#")[0]).netloc
                 with host_lock:
                     sem = host_sems.setdefault(
@@ -5063,20 +6244,20 @@ class App:
                     return test_source(src, timeout)
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {}
-                for i in idxs:
+                for i, key, src in snapshot:
                     if self.stop_event.is_set():
                         break
-                    src = copy.deepcopy(panel.sources[i])
-                    futs[ex.submit(run_one, src)] = i
+                    futs[ex.submit(run_one, src)] = (i, key)
                 for fut in as_completed(futs):
                     if self.stop_event.is_set():
                         break
-                    i = futs[fut]
+                    i, key = futs[fut]
                     try:
                         st, info, ms = fut.result()
                     except Exception as e:
                         st, info, ms = "fail", str(e), 0
-                    self.result_q.put(("test", panel, i, st, info, ms))
+                    self.result_q.put(
+                        ("test", panel, i, key, st, info, ms))
             self.result_q.put(("test_done", panel))
         threading.Thread(target=work, daemon=True).start()
         self.set_status(f"正在检验 {len(idxs)} 个书源…")
@@ -5091,17 +6272,19 @@ class App:
                 msg = self.result_q.get_nowait()
                 kind = msg[0]
                 if kind == "test":
-                    _, panel, i, st, info, ms = msg
-                    if i < len(panel.sources):
-                        self.status[src_key(panel.sources[i])] = \
-                            {"status": st, "info": info, "ms": ms}
+                    _, panel, i, key, st, info, ms = msg
+                    self.status[key] = \
+                        {"status": st, "info": info, "ms": ms}
+                    if i >= len(panel.sources) or \
+                            src_key(panel.sources[i]) != key:
+                        # 检验期间列表已变动：状态已按key存好，
+                        # 行内刷新跳过（test_done会全量refresh）
+                        i = -1
                     self._test_done += 1
                     panel.progress.configure(value=self._test_done)
                     panel.progress_lbl.configure(
                         text=f"{self._test_done}/{self._test_total}")
-                    badge, fg = panel.badge_of(i) \
-                        if i < len(panel.sources) else ("", MUTED)
-                    if panel.tree.exists(str(i)):
+                    if i >= 0 and panel.tree.exists(str(i)):
                         # 按列名定位，避免加列后写错位
                         cols = list(panel.tree["columns"])
                         vals = list(panel.tree.item(str(i), "values"))
@@ -5124,6 +6307,11 @@ class App:
                     _, panel, items, err = msg
                     if err:
                         messagebox.showerror("在线导入失败", err)
+                    elif not items:
+                        messagebox.showerror(
+                            "在线导入失败",
+                            "未解析到书源（地址返回的不是书源JSON，"
+                            "或书源缺少 bookSourceUrl）")
                     else:
                         panel.sources.extend(items)
                         panel.after_change(
@@ -5263,7 +6451,11 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def edit_generated(self):
-        src = self._generated_from_text()
+        try:
+            src = self._generated_from_text()
+        except Exception as e:
+            messagebox.showerror("JSON有误", str(e))
+            return
         if src is None:
             self.set_status("先生成书源，或右侧JSON有误")
             return
@@ -5298,9 +6490,10 @@ class App:
             self.set_status("先生成书源")
             return
         lib_urls = {norm_url(s.get("bookSourceUrl")): i
-                    for i, s in enumerate(self.lib_sources)}
+                    for i, s in enumerate(self.lib_sources)
+                    if norm_url(s.get("bookSourceUrl"))}
         k = norm_url(source.get("bookSourceUrl"))
-        if k in lib_urls:
+        if k and k in lib_urls:
             if not messagebox.askyesno(
                     "书源库已有同URL书源",
                     "覆盖更新库中同URL书源？"):
@@ -5439,8 +6632,15 @@ class App:
                 key = ("name" if "name" in orig
                        and "title" not in orig else "title")
                 entry[key] = title
-                entry["url"] = url
+                # url未改动时原样（占位条目url可能是单个空格）
+                entry["url"] = u.get() if u.get() == \
+                    orig.get("url") else url
                 out.append(entry)
+            if out == entries and isinstance(val, list):
+                return copy.deepcopy(val)
+            if out == entries and isinstance(val, str) \
+                    and val.strip().startswith("["):
+                return val    # 未改动：原样返回，不重排JSON
             return json.dumps(out, ensure_ascii=False) if out else ""
         frame._get_value = get_value
         frame._ensure_built = build
@@ -5458,8 +6658,10 @@ class App:
         self.label(bar, "搜索关键词", bold=True).pack(side="left")
         kw = self.entry(bar, width=20)
         kw.pack(side="left", padx=6)
-        kw.insert(0, (src.get("ruleSearch") or {}).get(
-            "checkKeyWord") or "我的")
+        _rs = src.get("ruleSearch")
+        kw.insert(0, (_rs.get("checkKeyWord")
+                       if isinstance(_rs, dict) else None)
+                  or "我的")
         box = self.rounded_box(dlg, expand=True)
         txt = tk.Text(box, bg=BG_INPUT, fg=TEXT, font=(FONT, 10),
                       relief="flat", wrap="word",
@@ -5510,6 +6712,11 @@ class App:
         return b
 
     def edit_source(self, panel, idx):
+        # 开关缺省值（与阅读一致）：启用类默认开，按钮/监听默认关
+        CHECK_DEFAULTS = {"enabled": True, "enabledExplore": True,
+                          "enabledCookieJar": True,
+                          "customButton": False,
+                          "eventListener": False}
         is_new = idx is None
         working = copy.deepcopy(panel.sources[idx]) if not is_new else {
             "bookSourceName": "", "bookSourceUrl": "",
@@ -5614,7 +6821,16 @@ class App:
                         w.insert("1.0", str(val))
                     w.grid(row=row, column=1, sticky="ew", pady=4)
                 elif kind == "check":
-                    var = tk.BooleanVar(value=bool(val))
+                    # 缺省开关按阅读默认显示（enabled等默认开），
+                    # 不能一打开编辑框就变关
+                    if val is None:
+                        init = CHECK_DEFAULTS.get(path, False)
+                    elif isinstance(val, str):
+                        init = val.strip().lower() not in (
+                            "false", "0", "no", "")
+                    else:
+                        init = bool(val)
+                    var = tk.BooleanVar(value=init)
                     w = tk.Checkbutton(
                         form, variable=var, bg=BG_PANEL, fg=TEXT,
                         selectcolor=BG_INPUT, activebackground=BG_PANEL,
@@ -5623,8 +6839,8 @@ class App:
                     w.grid(row=row, column=1, sticky="w", pady=4)
                 elif kind == "type":
                     var = tk.StringVar(
-                        value=TYPE_TEXT.get(val if isinstance(val, int)
-                                            else 0, "文本"))
+                        value=TYPE_TEXT.get(_source_type(working),
+                                            "文本"))
                     w = ttk.Combobox(form, width=12, state="readonly",
                                      textvariable=var,
                                      values=list(TYPE_TEXT.values()),
@@ -5632,7 +6848,7 @@ class App:
                     w._var = var
                     w.grid(row=row, column=1, sticky="w", pady=4)
                 elif kind == "group":
-                    var = tk.StringVar(value=val or "")
+                    var = tk.StringVar(value=_as_str(val))
                     w = ttk.Combobox(form, width=40, textvariable=var,
                                      values=group_values,
                                      style="Dark.TCombobox")
@@ -5674,15 +6890,33 @@ class App:
                 messagebox.showerror("JSON有误", str(e))
 
         def collect():
+            # 未改动的字段原样保留：空字符串不删、缺省开关不写False、
+            # 字典/列表字段不转JSON字符串、缺失的规则组不建空对象。
+            # 打开编辑框直接保存应与原书源完全一致。
             out = copy.deepcopy(working)
             for tab_name, fields in EDIT_FIELDS:
                 for label, path, kind in fields:
                     _k, w = widgets[path]
+                    orig = get_path(working, path)
                     if kind == "explore":
-                        set_path(out, path, w._get_value())
+                        v = w._get_value()
+                        if v != orig and not (v == "" and
+                                              orig in (None, "")):
+                            set_path(out, path, v)
                     elif kind == "text":
-                        v = w.get("1.0", "end").strip()
-                        if path in ("homepageModules", "ruleReview") and v:
+                        # end-1c 只去掉Text控件自带末尾换行，
+                        # 不strip：注释/规则首尾空白可能是有意的
+                        v = w.get("1.0", "end-1c")
+                        if isinstance(orig, (dict, list)):
+                            try:
+                                if json.loads(v) == orig:
+                                    continue
+                            except Exception:
+                                pass
+                        if v == orig or (not v.strip() and
+                                         orig in (None, "")):
+                            continue
+                        if path in ("homepageModules", "ruleReview") and v.strip():
                             try:
                                 set_path(out, path, json.loads(v))
                                 continue
@@ -5690,14 +6924,40 @@ class App:
                                 pass
                         set_path(out, path, v)
                     elif kind == "check":
-                        set_path(out, path, bool(w._var.get()))
+                        v = bool(w._var.get())
+                        if path not in working and \
+                                v == CHECK_DEFAULTS.get(path, False):
+                            continue
+                        if isinstance(orig, bool) and v == orig:
+                            continue
+                        set_path(out, path, v)
                     elif kind == "type":
                         rev = {v: k for k, v in TYPE_TEXT.items()}
-                        set_path(out, path, rev.get(w._var.get(), 0))
+                        v = rev.get(w._var.get(), 0)
+                        if path not in working and v == 0:
+                            continue
+                        if orig == v:
+                            continue
+                        set_path(out, path, v)
                     elif kind == "group":
-                        set_path(out, path, w._var.get().strip())
+                        v = w._var.get().strip()
+                        if v == orig or (isinstance(orig, str)
+                                         and v == orig.strip()) or \
+                                (v == "" and orig in (None, "")):
+                            continue
+                        set_path(out, path, v)
                     else:
-                        set_path(out, path, w.get().strip())
+                        # 规则首尾空白可能有语义（如 ## 后空格替换），
+                        # 不strip，精确比较
+                        v = w.get()
+                        if v == orig or (not v.strip() and
+                                         orig in (None, "")):
+                            continue
+                        if orig is not None and \
+                                not isinstance(orig, str) and \
+                                str(orig) == v:
+                            continue
+                        set_path(out, path, v)
             return out
 
         def save():
